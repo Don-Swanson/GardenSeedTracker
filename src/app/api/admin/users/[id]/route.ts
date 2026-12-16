@@ -1,9 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { Prisma } from '@prisma/client'
-import { getServerSession } from 'next-auth'
-import { authOptions } from '@/lib/auth'
+import { getAdminSession } from '@/lib/auth'
 import { prisma } from '@/lib/prisma'
-import { createAuditLog, AuditAction } from '@/lib/audit'
+import { AuditAction } from '@/lib/audit'
 import { checkUsernameAvailability } from '@/lib/username'
 import { sanitizeEmail, MAX_LENGTHS } from '@/lib/validation'
 
@@ -13,13 +12,12 @@ export async function GET(
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    const session = await getServerSession(authOptions)
-    if (!session?.user || session.user.role !== 'admin') {
+    const session = await getAdminSession()
+    if (!session?.user?.id) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 403 })
     }
 
     const { id } = await params
-
     const user = await prisma.user.findUnique({
       where: { id },
       select: {
@@ -33,10 +31,10 @@ export async function GET(
           select: {
             seeds: true,
             plantings: true,
-            wishlistItems: true
-          }
-        }
-      }
+            wishlistItems: true,
+          },
+        },
+      },
     })
 
     if (!user) {
@@ -56,8 +54,8 @@ export async function PATCH(
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    const session = await getServerSession(authOptions)
-    if (!session?.user || session.user.role !== 'admin') {
+    const session = await getAdminSession()
+    if (!session?.user?.id) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 403 })
     }
 
@@ -67,33 +65,34 @@ export async function PATCH(
 
     const user = await prisma.user.findUnique({
       where: { id },
-      select: { id: true, email: true, role: true, name: true, username: true }
+      select: { id: true, email: true, role: true, name: true, username: true },
     })
 
     if (!user) {
       return NextResponse.json({ error: 'User not found' }, { status: 404 })
     }
 
-    let updateData: any = {}
+    let updateData: Prisma.UserUpdateInput = {}
     let actionType: AuditAction = 'update_user_role'
     let auditDetails: Record<string, unknown> = { action }
-    let responseUser: { id: string; name: string | null; username: string | null; email: string } | undefined
+    let demotingAdmin = false
+    let emailChangedFrom: string | null = null
+    let emailChangedTo: string | null = null
 
     switch (action) {
       case 'makeAdmin':
         updateData = { role: 'admin' }
-        auditDetails.role = updateData.role
+        auditDetails.role = 'admin'
         break
       case 'removeAdmin':
         if (user.id === session.user.id) {
           return NextResponse.json({ error: 'Cannot remove your own admin role' }, { status: 400 })
         }
-        updateData = { role: 'user' }
-        auditDetails.role = updateData.role
+        demotingAdmin = true
+        updateData = { role: 'user', sessionVersion: { increment: 1 } }
+        auditDetails.role = 'user'
         break
       case 'updateDetails': {
-        // Plain trim (not sanitizeString's HTML-entity encoding) - names are
-        // rendered through React elsewhere, which already escapes them.
         const rawName = typeof data.name === 'string' ? data.name.trim() : ''
         if (rawName.length > MAX_LENGTHS.name) {
           return NextResponse.json({ error: 'Name is too long' }, { status: 400 })
@@ -118,9 +117,23 @@ export async function PATCH(
           if (existingEmail) {
             return NextResponse.json({ error: 'Another account already uses this email' }, { status: 400 })
           }
+          emailChangedFrom = user.email
+          emailChangedTo = email
         }
 
-        updateData = { name, username: normalizedUsername, email }
+        updateData = {
+          name,
+          username: normalizedUsername,
+          email,
+          ...(emailChangedFrom
+            ? {
+                pendingEmail: null,
+                emailChangeToken: null,
+                emailChangeExpires: null,
+                sessionVersion: { increment: 1 },
+              }
+            : {}),
+        }
         actionType = 'update_user_details'
         auditDetails = {
           action,
@@ -138,85 +151,127 @@ export async function PATCH(
     }
 
     try {
-      responseUser = await prisma.user.update({
-        where: { id },
-        data: updateData,
-        select: { id: true, name: true, username: true, email: true },
+      const txResult = await prisma.$transaction(async tx => {
+        if (demotingAdmin) {
+          // Enforce last-admin invariant atomically inside the transaction
+          const adminCount = await tx.user.count({ where: { role: 'admin' } })
+          if (adminCount <= 1) {
+            return { error: 'Cannot remove the last remaining admin', status: 400 as const }
+          }
+          // Remove admin notification subscriptions and revoke any active impersonation sessions
+          await tx.adminNotificationSettings.deleteMany({
+            where: { OR: [{ userId: id }, { adminEmail: user.email }] },
+          })
+          await tx.impersonationSession.updateMany({
+            where: { adminId: id, revokedAt: null },
+            data: { revokedAt: new Date() },
+          })
+        }
+
+        const responseUser = await tx.user.update({
+          where: { id },
+          data: updateData,
+          select: { id: true, name: true, username: true, email: true },
+        })
+
+        if (emailChangedFrom && emailChangedTo) {
+          await tx.verificationToken.deleteMany({
+            where: { identifier: { in: [emailChangedFrom, emailChangedTo] } },
+          })
+          await tx.adminNotificationSettings.updateMany({
+            where: { userId: id },
+            data: { adminEmail: emailChangedTo },
+          })
+        }
+
+        await tx.adminAuditLog.create({
+          data: {
+            adminId: session.user.id,
+            adminEmail: session.user.email || '',
+            action: actionType,
+            targetType: 'user',
+            targetId: id,
+            targetEmail: responseUser.email,
+            details: JSON.stringify(auditDetails),
+          },
+        })
+
+        return { user: responseUser }
       })
+
+      if ('error' in txResult) {
+        return NextResponse.json({ error: txResult.error }, { status: txResult.status })
+      }
+
+      return NextResponse.json({ success: true, user: txResult.user })
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
         return NextResponse.json({ error: 'That username or email is already in use' }, { status: 409 })
       }
       throw error
     }
-
-    await createAuditLog({
-      adminId: session.user.id,
-      adminEmail: session.user.email || '',
-      action: actionType,
-      targetType: 'user',
-      targetId: id,
-      targetEmail: responseUser.email,
-      details: auditDetails
-    })
-
-    return NextResponse.json({ success: true, user: responseUser })
   } catch (error) {
     console.error('Error updating user:', error)
     return NextResponse.json({ error: 'Failed to update user' }, { status: 500 })
   }
 }
 
-// DELETE /api/admin/users/[id] - Delete user data
+// DELETE /api/admin/users/[id] - Delete user data atomically with audit log
 export async function DELETE(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    const session = await getServerSession(authOptions)
-    if (!session?.user || session.user.role !== 'admin') {
+    const session = await getAdminSession()
+    if (!session?.user?.id) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 403 })
     }
 
     const { id } = await params
-
-    const user = await prisma.user.findUnique({
-      where: { id },
-      select: { id: true, email: true, role: true }
-    })
-
-    if (!user) {
-      return NextResponse.json({ error: 'User not found' }, { status: 404 })
-    }
-
-    if (user.id === session.user.id) {
+    if (id === session.user.id) {
       return NextResponse.json({ error: 'Cannot delete your own account from admin' }, { status: 400 })
     }
 
-    if (user.role === 'admin') {
-      return NextResponse.json({ error: 'Cannot delete another admin account' }, { status: 400 })
-    }
+    const txResult = await prisma.$transaction(async tx => {
+      const user = await tx.user.findUnique({
+        where: { id },
+        select: { id: true, email: true, role: true },
+      })
+      if (!user) return { error: 'User not found', status: 404 as const }
+      if (user.role === 'admin') {
+        return { error: 'Cannot delete another admin account', status: 400 as const }
+      }
 
-    // Delete all user data
-    await prisma.$transaction([
-      prisma.planting.deleteMany({ where: { userId: id } }),
-      prisma.seed.deleteMany({ where: { userId: id } }),
-      prisma.wishlistItem.deleteMany({ where: { userId: id } }),
-      prisma.plantRequest.deleteMany({ where: { userId: id } }),
-      prisma.session.deleteMany({ where: { userId: id } }),
-      prisma.account.deleteMany({ where: { userId: id } }),
-      prisma.user.delete({ where: { id } })
-    ])
+      await tx.planting.deleteMany({ where: { userId: id } })
+      await tx.seed.deleteMany({ where: { userId: id } })
+      await tx.wishlistItem.deleteMany({ where: { userId: id } })
+      await tx.plantRequest.deleteMany({ where: { userId: id } })
+      await tx.session.deleteMany({ where: { userId: id } })
+      await tx.account.deleteMany({ where: { userId: id } })
+      await tx.adminNotificationSettings.deleteMany({
+        where: { OR: [{ userId: id }, { adminEmail: user.email }] },
+      })
+      await tx.verificationToken.deleteMany({ where: { identifier: user.email } })
+      await tx.user.delete({ where: { id } })
 
-    await createAuditLog({
-      adminId: session.user.id,
-      adminEmail: session.user.email || '',
-      action: 'delete_user',
-      targetType: 'user',
-      targetId: id,
-      targetEmail: user.email,
-      details: { deletedEmail: user.email }
+      await tx.adminAuditLog.create({
+        data: {
+          adminId: session.user.id,
+          adminEmail: session.user.email || '',
+          action: 'delete_user',
+          targetType: 'user',
+          targetId: id,
+          targetEmail: user.email,
+          details: JSON.stringify({ deletedEmail: user.email }),
+        },
+      })
+
+      return { ok: true as const }
     })
+
+    if ('error' in txResult) {
+      return NextResponse.json({ error: txResult.error }, { status: txResult.status })
+    }
 
     return NextResponse.json({ success: true })
   } catch (error) {

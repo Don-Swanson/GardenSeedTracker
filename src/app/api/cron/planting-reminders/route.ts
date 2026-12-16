@@ -5,6 +5,7 @@ import { Resend } from 'resend'
 import { format, startOfDay } from 'date-fns'
 import { getEffectiveFirstFrostDate, getEffectiveLastFrostDate } from '@/lib/garden-utils'
 import { computePlantingReminders, type ReminderPlantInput } from '@/lib/planting-reminders'
+import { verifyCronAuth } from '@/lib/cron-auth'
 
 // Lazily initialize Resend to avoid build-time errors
 let resend: Resend | null = null
@@ -20,22 +21,19 @@ function getResendClient() {
 // production; for self-hosted/Docker installs see the `scheduler` service in
 // docker-compose.yml, which curls this endpoint on the same schedule).
 //
-// POST /api/cron/planting-reminders
+// Support both POST (Docker scheduler) and GET (Vercel Cron)
 export async function POST(request: Request) {
+  return handlePlantingReminders(request)
+}
+
+export async function GET(request: Request) {
+  return handlePlantingReminders(request)
+}
+
+async function handlePlantingReminders(request: Request) {
   try {
-    // Verify cron secret for security - REQUIRED
-    const authHeader = request.headers.get('authorization')
-    const cronSecret = process.env.CRON_SECRET
-
-    // SECURITY: Cron secret is required - reject if not configured
-    if (!cronSecret) {
-      console.error('SECURITY ERROR: CRON_SECRET environment variable is not set')
-      return NextResponse.json({ error: 'Server configuration error' }, { status: 500 })
-    }
-
-    if (authHeader !== `Bearer ${cronSecret}`) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-    }
+    const authError = verifyCronAuth(request)
+    if (authError) return authError
 
     const currentYear = new Date().getFullYear()
     const today = startOfDay(new Date())
@@ -168,9 +166,13 @@ export async function POST(request: Request) {
     }
 
     return NextResponse.json({
-      message: `Processed planting reminders`,
-      results,
-    })
+      message: 'Processed planting reminders',
+      results: {
+        sent: results.sent,
+        failed: results.failed,
+        skipped: results.skipped,
+      },
+    }, { headers: { 'Cache-Control': 'no-store' } })
   } catch (error) {
     console.error('Planting reminder cron failed:', error)
     return NextResponse.json(
@@ -225,7 +227,7 @@ async function sendConsolidatedReminder(
       return { sent: false, skipped: true, error: 'Email service not configured' }
     }
 
-    await emailClient.emails.send({
+    const sendResult = await emailClient.emails.send({
       from: process.env.EMAIL_FROM || 'Garden Seed Tracker <noreply@example.com>',
       to: email,
       subject: `🌱 Time to Start Planting! ${newReminders.length} plant${newReminders.length > 1 ? 's' : ''} ready`,
@@ -240,6 +242,11 @@ async function sendConsolidatedReminder(
       }),
     })
 
+    if (sendResult?.error) {
+      console.error('Resend returned an error for planting reminder:', sendResult.error.message || 'Unknown error')
+      return { sent: false, skipped: false, error: 'Email delivery failed' }
+    }
+
     await prisma.plantingReminderLog.createMany({
       data: newReminders.map(r => ({
         userId,
@@ -251,11 +258,9 @@ async function sendConsolidatedReminder(
       })),
     })
 
-    console.log(`Planting reminder sent to ${email}`)
     return { sent: true, skipped: false }
   } catch (error) {
-    const errorMsg = error instanceof Error ? error.message : 'Unknown error'
-    console.error(`Failed to send planting reminder to ${email}:`, error)
-    return { sent: false, skipped: false, error: `Failed to send to ${email}: ${errorMsg}` }
+    console.error('Failed to send planting reminder:', error instanceof Error ? error.message : 'Unknown error')
+    return { sent: false, skipped: false, error: 'Email delivery failed' }
   }
 }

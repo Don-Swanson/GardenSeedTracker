@@ -2,54 +2,17 @@
 
 import { Suspense } from 'react'
 import { useSearchParams, redirect } from 'next/navigation'
-import { useEffect, useState } from 'react'
 import { useSession } from 'next-auth/react'
 import Link from 'next/link'
 import { Leaf, Mail, ArrowLeft, CheckCircle, Loader2 } from 'lucide-react'
 
 function VerifyRequestPageContent() {
   const searchParams = useSearchParams()
-  const { data: session, status } = useSession()
+  const { status } = useSession()
   const email = searchParams.get('email') || ''
-  const remember = searchParams.get('remember') === 'true'
-  const [extending, setExtending] = useState(false)
-  const [extended, setExtended] = useState(false)
-
-  // When user is authenticated and requested "remember me", extend the session
-  useEffect(() => {
-    async function extendSession() {
-      if (session?.user && remember && !extending && !extended) {
-        setExtending(true)
-        try {
-          await fetch('/api/auth/extend-session', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ remember: true }),
-          })
-          setExtended(true)
-        } catch (error) {
-          console.error('Failed to extend session:', error)
-        } finally {
-          setExtending(false)
-        }
-      }
-    }
-    extendSession()
-  }, [session, remember, extending, extended])
 
   // If authenticated, redirect to home
   if (status === 'authenticated') {
-    if (extending) {
-      return (
-        <div className="min-h-screen bg-gradient-to-br from-garden-50 to-garden-100 dark:from-gray-900 dark:to-gray-800 flex items-center justify-center p-4">
-          <div className="text-center">
-            <Loader2 className="w-8 h-8 text-garden-600 dark:text-garden-400 animate-spin mx-auto mb-4" />
-            <p className="text-gray-600 dark:text-gray-300">Setting up your session...</p>
-          </div>
-        </div>
-      )
-    }
-    // Redirect to home after session is ready
     redirect('/')
   }
 
@@ -86,7 +49,6 @@ function VerifyRequestPageContent() {
                 <p className="font-medium text-garden-800 dark:text-garden-200">Click the link in your email to sign in</p>
                 <p className="text-garden-600 dark:text-garden-400 mt-1">
                   The link is valid for 24 hours.
-                  {remember && ' You\'ll stay signed in for 1 year.'}
                 </p>
               </div>
             </div>

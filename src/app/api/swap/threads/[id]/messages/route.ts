@@ -27,10 +27,15 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
 
     const thread = await prisma.swapThread.findUnique({
       where: { id: threadId },
-      include: { listing: { select: { customPlantName: true, plantType: { select: { name: true } } } } },
+      include: { listing: { select: { status: true, customPlantName: true, plantType: { select: { name: true } } } } },
     })
     if (!thread || (thread.initiatorId !== userId && thread.ownerId !== userId)) {
       return NextResponse.json({ error: 'Conversation not found' }, { status: 404 })
+    }
+
+    // Freeze replies when a listing has been hidden by moderation or deleted
+    if (thread.listing.status === 'hidden' || thread.listing.status === 'deleted') {
+      return NextResponse.json({ error: 'This conversation is closed' }, { status: 403 })
     }
 
     const data = await req.json()
@@ -40,34 +45,36 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
     }
 
     const isInitiator = thread.initiatorId === userId
-    const otherPartyId = isInitiator ? thread.ownerId : thread.initiatorId
-    if (await isBlockedEitherWay(prisma, userId, otherPartyId)) {
-      return NextResponse.json({ error: 'Unable to send messages in this conversation' }, { status: 403 })
-    }
     const recipientId = isInitiator ? thread.ownerId : thread.initiatorId
 
-    // One shared timestamp - see the note in /api/swap/threads about why
-    // this shouldn't be two separate `new Date()` calls.
-    const now = new Date()
-    const [message] = await prisma.$transaction([
-      prisma.swapMessage.create({ data: { threadId, senderId: userId, body } }),
-      prisma.swapThread.update({
+    const txResult = await prisma.$transaction(async tx => {
+      if (await isBlockedEitherWay(tx, userId, recipientId)) {
+        return { error: 'Unable to send messages in this conversation', status: 403 as const }
+      }
+      const now = new Date()
+      const message = await tx.swapMessage.create({ data: { threadId, senderId: userId, body } })
+      await tx.swapThread.update({
         where: { id: threadId },
         data: {
           lastMessageAt: now,
           ...(isInitiator ? { initiatorLastReadAt: now } : { ownerLastReadAt: now }),
         },
-      }),
-    ])
+      })
+      return { message, status: 201 as const }
+    })
+
+    if ('error' in txResult) {
+      return NextResponse.json({ error: txResult.error }, { status: txResult.status })
+    }
 
     await notifyThreadParticipant({
       threadId,
       recipientId,
-      senderUsername: sender?.username || 'a gardener',
+      senderUsername: sender.username,
       plantName: thread.listing.plantType?.name || thread.listing.customPlantName || 'plant',
     })
 
-    return NextResponse.json(message, { status: 201 })
+    return NextResponse.json(txResult.message, { status: 201 })
   } catch (error) {
     console.error('Error sending swap reply:', error)
     return NextResponse.json({ error: 'Failed to send message' }, { status: 500 })

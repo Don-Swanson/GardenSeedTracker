@@ -166,6 +166,7 @@ export function validateEnum<T extends string>(
  * Rate limiting helper - checks if too many requests from same source
  * Simple in-memory implementation (use Redis for production at scale)
  */
+const MAX_RATE_LIMIT_ENTRIES = 10000
 const rateLimitMap = new Map<string, { count: number; resetTime: number }>()
 
 export function checkRateLimit(
@@ -176,13 +177,20 @@ export function checkRateLimit(
   const now = Date.now()
   const record = rateLimitMap.get(key)
   
-  // Clean up old entries periodically
-  if (rateLimitMap.size > 10000) {
+  // Clean up expired entries and enforce a hard cap to prevent unbounded memory growth
+  if (rateLimitMap.size >= MAX_RATE_LIMIT_ENTRIES) {
     const keysToDelete: string[] = []
     rateLimitMap.forEach((v, k) => {
       if (v.resetTime < now) keysToDelete.push(k)
     })
     keysToDelete.forEach(k => rateLimitMap.delete(k))
+
+    // If still at capacity with live entries, evict oldest entries (Map preserves insertion order)
+    while (rateLimitMap.size >= MAX_RATE_LIMIT_ENTRIES) {
+      const oldestKey = rateLimitMap.keys().next().value
+      if (oldestKey === undefined) break
+      rateLimitMap.delete(oldestKey)
+    }
   }
   
   if (!record || record.resetTime < now) {
@@ -197,4 +205,26 @@ export function checkRateLimit(
   
   record.count++
   return { allowed: true, remaining: maxRequests - record.count, resetIn: record.resetTime - now }
+}
+
+/**
+ * Extract client IP for rate-limiting keys.
+ */
+export function getClientIp(request: Request): string {
+  const forwarded = request.headers.get('x-forwarded-for')
+  const realIp = request.headers.get('x-real-ip')
+  return forwarded?.split(',')[0]?.trim() || realIp?.trim() || 'unknown'
+}
+
+/**
+ * Validate an IANA timezone identifier (e.g. "America/Chicago").
+ */
+export function isValidTimezone(tz: unknown): tz is string {
+  if (typeof tz !== 'string' || tz.length === 0 || tz.length > 100) return false
+  try {
+    Intl.DateTimeFormat(undefined, { timeZone: tz })
+    return true
+  } catch {
+    return false
+  }
 }

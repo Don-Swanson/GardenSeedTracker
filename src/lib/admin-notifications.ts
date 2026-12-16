@@ -27,19 +27,29 @@ interface NotificationData {
 }
 
 /**
- * Get all admin emails that have subscribed to a specific notification type
+ * Get current verified emails of ACTIVE admins who have subscribed to a specific notification type.
+ * Joins against User.role === 'admin' so demoted/deleted admins or stale emails never receive alerts.
  */
 async function getSubscribedAdmins(notificationType: AdminNotificationType): Promise<string[]> {
   const settings = await prisma.adminNotificationSettings.findMany({
     where: {
-      [notificationType]: true
+      [notificationType]: true,
+      user: {
+        role: 'admin',
+      },
     },
     select: {
-      adminEmail: true
-    }
+      user: {
+        select: {
+          email: true,
+        },
+      },
+    },
   })
-  
-  return settings.map((s: { adminEmail: string }) => s.adminEmail)
+
+  return settings
+    .map(s => s.user?.email)
+    .filter((email): email is string => typeof email === 'string' && email.length > 0)
 }
 
 /**
@@ -77,10 +87,8 @@ async function sendEmail(to: string, subject: string, html: string, text: string
       text,
       html,
     })
-
-    console.log(`✅ Admin notification sent to ${to}: ${subject}`)
   } catch (error) {
-    console.error(`❌ Failed to send admin notification to ${to}:`, error)
+    console.error('Failed to send admin notification:', error instanceof Error ? error.message : 'Unknown error')
   }
 }
 
@@ -214,14 +222,10 @@ export function generateEmailContent(type: AdminNotificationType, data: Notifica
       return {
         subject: `🚩 Swap Board Report Filed`,
         html: wrapInTemplate('Swap Board Report', `
-          <p style="color: #374151; line-height: 1.6;">A listing or message on the swap board has been reported:</p>
-          <div style="background: #fef2f2; border: 1px solid #fecaca; border-radius: 8px; padding: 16px; margin: 16px 0;">
-            <p style="margin: 0; color: #991b1b;"><strong>Reported by:</strong> ${escapeHtml(data.userEmail || data.userName || 'A user')}</p>
-            ${data.additionalInfo?.reason ? `<p style="margin: 8px 0 0 0; color: #991b1b;"><strong>Reason:</strong> ${escapeHtml(String(data.additionalInfo.reason))}</p>` : ''}
-          </div>
+          <p style="color: #374151; line-height: 1.6;">A listing or message on the swap board has been reported and is waiting for moderation review.</p>
           <a href="${escapeHtml(baseUrl)}/admin/swap" style="display: inline-block; background: #16a34a; color: white; padding: 10px 20px; border-radius: 6px; text-decoration: none; font-weight: 500;">Review Report</a>
         `),
-        text: `Swap Board Report\n\nReported by: ${data.userEmail || data.userName || 'A user'}${data.additionalInfo?.reason ? `\nReason: ${data.additionalInfo.reason}` : ''}\n\nReview: ${baseUrl}/admin/swap`
+        text: `Swap Board Report\n\nA listing or message on the swap board has been reported.\n\nReview in admin console: ${baseUrl}/admin/swap`
       }
 
     case 'errorAlerts':
@@ -248,23 +252,28 @@ export function generateEmailContent(type: AdminNotificationType, data: Notifica
 /**
  * Initialize admin notification settings for a new admin
  */
-export async function initializeAdminNotifications(adminEmail: string) {
-  const existing = await prisma.adminNotificationSettings.findUnique({
-    where: { adminEmail }
+export async function initializeAdminNotifications(userId: string, adminEmail: string) {
+  const existing = await prisma.adminNotificationSettings.findFirst({
+    where: { OR: [{ userId }, { adminEmail }] },
   })
   
   if (!existing) {
     await prisma.adminNotificationSettings.create({
-      data: { adminEmail }
+      data: { userId, adminEmail },
     })
-    console.log(`✅ Created notification settings for admin: ${adminEmail}`)
+  } else if (existing.userId !== userId || existing.adminEmail !== adminEmail) {
+    await prisma.adminNotificationSettings.update({
+      where: { id: existing.id },
+      data: { userId, adminEmail },
+    })
   }
 }
 
 /**
- * Update admin notification preferences
+ * Update admin notification preferences (keyed by userId)
  */
 export async function updateAdminNotifications(
+  userId: string,
   adminEmail: string,
   preferences: {
     newUserSignup?: boolean
@@ -278,9 +287,8 @@ export async function updateAdminNotifications(
     errorAlerts?: boolean
   }
 ) {
-  // Filter out undefined values to only update what was provided
-  const updateData: any = {}
-  const createData: any = { adminEmail }
+  const updateData: Record<string, unknown> = { userId, adminEmail }
+  const createData: Record<string, unknown> = { userId, adminEmail }
   
   const keys = [
     'newUserSignup', 'userDeleted', 'newPlantSubmission',
@@ -293,19 +301,27 @@ export async function updateAdminNotifications(
       createData[key] = preferences[key]
     }
   }
-  
-  return prisma.adminNotificationSettings.upsert({
-    where: { adminEmail },
-    update: updateData,
-    create: createData
+
+  const existing = await prisma.adminNotificationSettings.findFirst({
+    where: { OR: [{ userId }, { adminEmail }] },
+    select: { id: true },
+  })
+  if (existing) {
+    return prisma.adminNotificationSettings.update({
+      where: { id: existing.id },
+      data: updateData,
+    })
+  }
+  return prisma.adminNotificationSettings.create({
+    data: createData as { userId: string; adminEmail: string },
   })
 }
 
 /**
- * Get admin notification preferences
+ * Get admin notification preferences (keyed by userId)
  */
-export async function getAdminNotifications(adminEmail: string) {
-  return prisma.adminNotificationSettings.findUnique({
-    where: { adminEmail }
+export async function getAdminNotifications(userId: string, adminEmail?: string) {
+  return prisma.adminNotificationSettings.findFirst({
+    where: adminEmail ? { OR: [{ userId }, { adminEmail }] } : { userId },
   })
 }

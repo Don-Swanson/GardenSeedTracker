@@ -37,6 +37,12 @@ export default function SwapConversationPage({ params }: { params: Promise<{ id:
       .then(data => {
         if (data.error) throw new Error(data.error)
         setThread(data)
+        const newestAt = data.messages?.[data.messages.length - 1]?.createdAt
+        fetch(`/api/swap/threads/${id}/read`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ readThrough: newestAt || new Date().toISOString() }),
+        }).catch(() => {})
       })
       .catch(err => setError(err instanceof Error ? err.message : 'Failed to load conversation'))
       .finally(() => setLoading(false))

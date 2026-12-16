@@ -2,8 +2,8 @@ import { prisma } from '@/lib/prisma'
 import { NextResponse } from 'next/server'
 import { getAuthSession } from '@/lib/auth'
 
-// Helper to verify event ownership through planting
-async function verifyEventOwnership(eventId: string, userId: string) {
+// Helper to verify event ownership and parent planting ID
+async function verifyEventOwnership(plantingId: string, eventId: string, userId: string) {
   const event = await prisma.plantingEvent.findUnique({
     where: { id: eventId },
     include: {
@@ -13,7 +13,7 @@ async function verifyEventOwnership(eventId: string, userId: string) {
     },
   })
   
-  if (!event || event.planting.userId !== userId) {
+  if (!event || event.plantingId !== plantingId || event.planting.userId !== userId) {
     return null
   }
   
@@ -32,11 +32,11 @@ export async function PUT(
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
     }
 
-    const { eventId } = await params
+    const { id: plantingId, eventId } = await params
     const data = await request.json()
 
     // Verify event belongs to user's planting
-    const existing = await verifyEventOwnership(eventId, session.user.id)
+    const existing = await verifyEventOwnership(plantingId, eventId, session.user.id)
     if (!existing) {
       return NextResponse.json({ error: 'Planting event not found' }, { status: 404 })
     }
@@ -70,10 +70,10 @@ export async function DELETE(
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
     }
 
-    const { eventId } = await params
+    const { id: plantingId, eventId } = await params
 
     // Verify event belongs to user's planting
-    const existing = await verifyEventOwnership(eventId, session.user.id)
+    const existing = await verifyEventOwnership(plantingId, eventId, session.user.id)
     if (!existing) {
       return NextResponse.json({ error: 'Planting event not found' }, { status: 404 })
     }
@@ -101,10 +101,10 @@ export async function GET(
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
     }
 
-    const { eventId } = await params
+    const { id: plantingId, eventId } = await params
 
     // Verify event belongs to user's planting
-    const event = await verifyEventOwnership(eventId, session.user.id)
+    const event = await verifyEventOwnership(plantingId, eventId, session.user.id)
     if (!event) {
       return NextResponse.json({ error: 'Planting event not found' }, { status: 404 })
     }

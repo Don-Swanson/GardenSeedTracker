@@ -1,10 +1,17 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma'
 import { checkUsernameAvailability } from '@/lib/username'
+import { checkRateLimit, getClientIp } from '@/lib/validation'
 
 // GET /api/auth/check-username - Check if username is available
 export async function GET(req: NextRequest) {
   try {
+    const ip = getClientIp(req)
+    const rateLimit = checkRateLimit(`check-username:${ip}`, 30, 60 * 1000)
+    if (!rateLimit.allowed) {
+      return NextResponse.json({ error: 'Too many requests' }, { status: 429 })
+    }
+
     const { searchParams } = new URL(req.url)
     const username = searchParams.get('username')
 

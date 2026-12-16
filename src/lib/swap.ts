@@ -83,3 +83,62 @@ export async function isBlockedEitherWay(db: Db, userAId: string, userBId: strin
   })
   return !!block
 }
+
+export function isListingExpired(listing: { expiresAt: Date | null }): boolean {
+  return listing.expiresAt !== null && listing.expiresAt.getTime() <= Date.now()
+}
+
+/** Round distance to coarse 5-mile bands so browse results cannot triangulate a ~1 km pin. */
+export function coarsenDistanceMiles(miles: number): number {
+  if (!Number.isFinite(miles) || miles <= 5) return 5
+  return Math.round(miles / 5) * 5
+}
+
+/**
+ * Strip private/internal fields (coordinates, inventory seedId, real name, exact lastActiveAt)
+ * before returning a swap listing to non-owner callers.
+ */
+export function serializePublicSwapListing<T extends {
+  id: string
+  userId: string
+  type: string
+  plantTypeId: string | null
+  customPlantName: string | null
+  variety: string | null
+  quantity: string | null
+  description: string | null
+  status: string
+  shippingOk: boolean
+  localPickupOk: boolean
+  expiresAt: Date | null
+  createdAt: Date
+  updatedAt: Date
+  plantType?: { id: string; name: string; category: string } | null
+  user?: { id: string; username: string | null; lastActiveAt?: Date | null } | null
+}>(listing: T, distanceMiles?: number) {
+  return {
+    id: listing.id,
+    userId: listing.userId,
+    type: listing.type,
+    plantTypeId: listing.plantTypeId,
+    customPlantName: listing.customPlantName,
+    variety: listing.variety,
+    quantity: listing.quantity,
+    description: listing.description,
+    status: listing.status,
+    shippingOk: listing.shippingOk,
+    localPickupOk: listing.localPickupOk,
+    expiresAt: listing.expiresAt,
+    createdAt: listing.createdAt,
+    updatedAt: listing.updatedAt,
+    plantType: listing.plantType ?? null,
+    user: listing.user
+      ? {
+          id: listing.user.id,
+          username: listing.user.username,
+          activityLabel: coarseActivityLabel(listing.user.lastActiveAt ?? null),
+        }
+      : null,
+    ...(distanceMiles !== undefined ? { distanceMiles: coarsenDistanceMiles(distanceMiles) } : {}),
+  }
+}

@@ -28,6 +28,7 @@ model User {
   updatedAt     DateTime  @updatedAt
   lastActiveAt  DateTime? // Updated on session activity (throttled); used for "last active" display
   onboardedAt   DateTime? // Set once the guided profile setup (name/username/location) is done or skipped
+  sessionVersion Int      @default(0) // Incremented on logout, email change, or demotion to revoke copied JWTs
 
   // Relations
   accounts      Account[]
@@ -37,6 +38,9 @@ model User {
   wishlistItems WishlistItem[]
   gardenLocations GardenLocation[]
   settings      UserSettings?
+  adminNotificationSettings AdminNotificationSettings?
+  impersonationsStarted  ImpersonationSession[] @relation("ImpersonationAdmin")
+  impersonationsReceived ImpersonationSession[] @relation("ImpersonationTarget")
   plantRequests PlantRequest[]
   plantSubmissions PlantingGuide[] @relation("PlantSubmissions")
   swapListings  SwapListing[]
@@ -90,9 +94,24 @@ model SignupData {
   email     String   @unique
   name      String
   username  String?  @unique // Reserves the username for the pending signup so two people can't race for it
+  nonceHash String?  // SHA-256 of the initiating browser's HttpOnly signup nonce cookie
   expiresAt DateTime
   createdAt DateTime @default(now())
   
+  @@index([expiresAt])
+}
+
+model ImpersonationSession {
+  id           String    @id @default(cuid())
+  adminId      String
+  admin        User      @relation("ImpersonationAdmin", fields: [adminId], references: [id], onDelete: Cascade)
+  targetUserId String
+  targetUser   User      @relation("ImpersonationTarget", fields: [targetUserId], references: [id], onDelete: Cascade)
+  expiresAt    DateTime
+  revokedAt    DateTime?
+  createdAt    DateTime  @default(now())
+
+  @@index([adminId])
   @@index([expiresAt])
 }
 
@@ -479,7 +498,9 @@ model AdminAuditLog {
 
 model AdminNotificationSettings {
   id                      String   @id @default(cuid())
-  adminEmail              String   @unique  // Admin's email address
+  userId                  String?  @unique  // Linked to the admin's User record (checked for active admin role at send time)
+  user                    User?    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  adminEmail              String   @unique  // Legacy/cached admin email address
   
   // User events
   newUserSignup           Boolean  @default(true)
@@ -635,6 +656,7 @@ model SwapReport {
   reportedUser   User?    @relation("SwapReportsReceived", fields: [reportedUserId], references: [id], onDelete: Cascade)
 
   reason         String
+  snapshotText   String?  // Snapshot of reported content preserved independently
   status         String   @default("pending") // "pending", "resolved", "dismissed"
   adminNotes     String?
   reviewedById   String?

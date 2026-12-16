@@ -2,6 +2,9 @@ import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma'
 import { validateApiKey } from '@/lib/api-auth'
 import { createAuditLog } from '@/lib/audit'
+import { deletePlantPreservingReferences } from '@/lib/plant-delete'
+
+const MAX_BULK_PLANTS = 100
 
 /**
  * Admin API for Plant Database Management
@@ -27,10 +30,10 @@ export async function GET(req: NextRequest) {
 
   try {
     const { searchParams } = new URL(req.url)
-    const search = searchParams.get('search') || ''
-    const category = searchParams.get('category') || ''
-    const page = parseInt(searchParams.get('page') || '1')
-    const limit = Math.min(parseInt(searchParams.get('limit') || '50'), 500)
+    const search = (searchParams.get('search') || '').slice(0, 100)
+    const category = (searchParams.get('category') || '').slice(0, 50)
+    const page = Math.max(1, parseInt(searchParams.get('page') || '1', 10) || 1)
+    const limit = Math.min(100, Math.max(1, parseInt(searchParams.get('limit') || '50', 10) || 50))
     const skip = (page - 1) * limit
     const includeUnapproved = searchParams.get('include_unapproved') === 'true'
 
@@ -168,6 +171,13 @@ export async function PATCH(req: NextRequest) {
       )
     }
 
+    if (plants.length > MAX_BULK_PLANTS) {
+      return NextResponse.json(
+        { success: false, error: `Maximum ${MAX_BULK_PLANTS} plants per bulk request` },
+        { status: 400 }
+      )
+    }
+
     const results: { success: string[]; failed: { name: string; error: string }[] } = {
       success: [],
       failed: []
@@ -215,21 +225,23 @@ export async function PATCH(req: NextRequest) {
         }
       })
     } else if (operation === 'delete') {
-      // Bulk delete by IDs
+      // Bulk delete by IDs while preserving user seed/wishlist/swap references
       for (const item of plants) {
         try {
-          const id = typeof item === 'string' ? item : item.id
-          if (!id) {
+          const id = typeof item === 'string' ? item : item?.id
+          if (typeof id !== 'string' || !id) {
             results.failed.push({ name: 'unknown', error: 'id is required for delete' })
             continue
           }
 
-          await prisma.plantingGuide.delete({
-            where: { id }
-          })
+          const deleted = await prisma.$transaction(tx => deletePlantPreservingReferences(tx, id))
+          if (!deleted) {
+            results.failed.push({ name: id, error: 'Plant not found' })
+            continue
+          }
           results.success.push(`Deleted: ${id}`)
-        } catch (err: any) {
-          results.failed.push({ name: typeof item === 'string' ? item : item.id || 'unknown', error: err.message })
+        } catch (err: unknown) {
+          results.failed.push({ name: typeof item === 'string' ? item : item?.id || 'unknown', error: err instanceof Error ? err.message : 'Delete failed' })
         }
       }
 

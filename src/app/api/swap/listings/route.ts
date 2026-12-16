@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma'
 import { getAuthSession } from '@/lib/auth'
 import { boundingBox, haversineMiles, roundCoordinateForPrivacy } from '@/lib/geo'
-import { SWAP_LISTING_EXPIRY_DAYS, SWAP_QUANTITY_MAX_LENGTH } from '@/lib/swap'
+import { SWAP_LISTING_EXPIRY_DAYS, SWAP_QUANTITY_MAX_LENGTH, serializePublicSwapListing } from '@/lib/swap'
 import { sanitizeText, sanitizeInteger, checkRateLimit, MAX_LENGTHS } from '@/lib/validation'
 import { Prisma } from '@prisma/client'
 
@@ -29,7 +29,7 @@ export async function GET(req: NextRequest) {
 
     const conditions: Prisma.SwapListingWhereInput[] = []
     if (mine) {
-      conditions.push({ userId: session.user.id })
+      conditions.push({ userId: session.user.id, status: { not: 'deleted' } })
     } else {
       conditions.push({ status: 'active' })
       conditions.push({ OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] })
@@ -85,7 +85,7 @@ export async function GET(req: NextRequest) {
 
     const where: Prisma.SwapListingWhereInput = { AND: conditions }
     const includeForDisplay = {
-      user: { select: { id: true, username: true, name: true, lastActiveAt: true } },
+      user: { select: { id: true, username: true, lastActiveAt: true } },
       plantType: { select: { id: true, name: true, category: true } },
     } satisfies Prisma.SwapListingInclude
 
@@ -115,7 +115,7 @@ export async function GET(req: NextRequest) {
       const paged = withDistance.slice((page - 1) * limit, page * limit)
 
       return NextResponse.json({
-        listings: paged.map(({ listing, distanceMiles }) => ({ ...listing, distanceMiles: Math.round(distanceMiles) })),
+        listings: paged.map(({ listing, distanceMiles }) => serializePublicSwapListing(listing, distanceMiles)),
         pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
       })
     }
@@ -132,7 +132,7 @@ export async function GET(req: NextRequest) {
     ])
 
     return NextResponse.json({
-      listings,
+      listings: mine ? listings : listings.map(listing => serializePublicSwapListing(listing)),
       pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
     })
   } catch (error) {

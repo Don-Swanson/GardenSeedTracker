@@ -5,6 +5,8 @@ import { isTrustedMutation } from '../../src/lib/request-origin'
 import { createImpersonationCookie, readImpersonationCookie } from '../../src/lib/impersonation'
 import { validateApiKey } from '../../src/lib/api-auth'
 import { generatePlantingReminderEmailHtml } from '../../src/lib/planting-reminder-email'
+import { verifyCronAuth } from '../../src/lib/cron-auth'
+import { GET as getMoon } from '../../src/app/api/moon/route'
 import proxy from '../../src/proxy'
 import type { NextFetchEvent } from 'next/server'
 import { safeCallbackPath } from '../../src/lib/redirects'
@@ -78,4 +80,31 @@ test('planting reminder HTML encodes names, varieties and link attributes', () =
   assert.ok(!html.includes('<img'))
   assert.ok(html.includes('&lt;img'))
   assert.ok(html.includes('&quot;'))
+})
+
+test('cron auth fails closed when secret is unset and verifies bearer tokens in constant time', t => {
+  const previous = process.env.CRON_SECRET
+  delete process.env.CRON_SECRET
+  t.after(() => { if (previous === undefined) delete process.env.CRON_SECRET; else process.env.CRON_SECRET = previous })
+
+  assert.equal(verifyCronAuth(new Request('https://garden.example/api/cron/expire-swap-listings'))?.status, 500)
+  process.env.CRON_SECRET = 'cron-test-secret-123'
+  assert.equal(verifyCronAuth(new Request('https://garden.example/api/cron/expire-swap-listings'))?.status, 401)
+  assert.equal(verifyCronAuth(new Request('https://garden.example/api/cron/expire-swap-listings', {
+    headers: { authorization: 'Bearer wrong' },
+  }))?.status, 401)
+  assert.equal(verifyCronAuth(new Request('https://garden.example/api/cron/expire-swap-listings', {
+    headers: { authorization: 'Bearer cron-test-secret-123' },
+  })), null)
+})
+
+test('/api/moon strictly validates ISO date parameters and rejects injection payloads', async () => {
+  for (const bad of ['2026-01-01&lat=0', 'not-a-date', '2026-02-30', '1800-01-01', '9999-01-01']) {
+    const res = await getMoon(new Request(`https://garden.example/api/moon?date=${encodeURIComponent(bad)}`))
+    assert.equal(res.status, 400, bad)
+  }
+  const ok = await getMoon(new Request('https://garden.example/api/moon?date=2026-12-15'))
+  assert.equal(ok.status, 200)
+  const data = await ok.json()
+  assert.equal(data.date, '2026-12-15')
 })

@@ -1,14 +1,14 @@
 import { prisma } from './prisma'
 import { generateSwapMessageNotificationEmailHtml } from './swap-message-email'
-import { shouldSendThreadNotification } from './swap'
+import { SWAP_MESSAGE_NOTIFY_THROTTLE_MS } from './swap'
+import { checkRateLimit } from './validation'
 
 const IS_PRODUCTION = process.env.NODE_ENV === 'production'
 
 /**
- * Called after a swap message is created. Applies the per-thread throttle
- * and the recipient's opt-out, and records lastNotifiedAt before sending so
- * a slow email provider can't cause a duplicate send on retry. Failures are
- * swallowed - a notification email must never fail the message send itself.
+ * Called after a swap message is created. Atomically claims the per-thread
+ * notification slot and enforces a per-recipient hourly email budget so
+ * concurrent sends or multi-listing spam cannot flood a recipient's inbox.
  */
 export async function notifyThreadParticipant(params: {
   threadId: string
@@ -17,8 +17,8 @@ export async function notifyThreadParticipant(params: {
   plantName: string
 }): Promise<void> {
   try {
-    const thread = await prisma.swapThread.findUnique({ where: { id: params.threadId }, select: { lastNotifiedAt: true } })
-    if (!thread || !shouldSendThreadNotification(thread.lastNotifiedAt)) return
+    const recipientBudget = checkRateLimit(`swap-email-recipient:${params.recipientId}`, 10, 60 * 60 * 1000)
+    if (!recipientBudget.allowed) return
 
     const recipient = await prisma.user.findUnique({
       where: { id: params.recipientId },
@@ -26,7 +26,18 @@ export async function notifyThreadParticipant(params: {
     })
     if (!recipient?.email || recipient.settings?.swapMessageEmails === false) return
 
-    await prisma.swapThread.update({ where: { id: params.threadId }, data: { lastNotifiedAt: new Date() } })
+    // Atomically claim the notification window to prevent concurrent double-sends
+    const now = new Date()
+    const cutoff = new Date(now.getTime() - SWAP_MESSAGE_NOTIFY_THROTTLE_MS)
+    const claimed = await prisma.swapThread.updateMany({
+      where: {
+        id: params.threadId,
+        OR: [{ lastNotifiedAt: null }, { lastNotifiedAt: { lt: cutoff } }],
+      },
+      data: { lastNotifiedAt: now },
+    })
+    if (claimed.count === 0) return
+
     await notifySwapMessageRecipient({
       recipientEmail: recipient.email,
       recipientName: recipient.name || 'Gardener',
@@ -34,15 +45,13 @@ export async function notifyThreadParticipant(params: {
       plantName: params.plantName,
     })
   } catch (error) {
-    console.error('Failed to send swap message notification:', error)
+    console.error('Failed to send swap message notification:', error instanceof Error ? error.message : 'Unknown error')
   }
 }
 
 /**
- * "You have a new swap board message" email - sent via nodemailer, matching
- * the rest of the app's notification emails (support, admin notifications).
- * Never includes the message text or either party's email address; see
- * generateSwapMessageNotificationEmailHtml for why.
+ * "You have a new swap board message" email - sent via nodemailer.
+ * Never includes the message text or either party's email address.
  */
 export async function notifySwapMessageRecipient(params: {
   recipientEmail: string
@@ -60,12 +69,9 @@ export async function notifySwapMessageRecipient(params: {
   const subject = `New swap board message from @${params.senderUsername}`
 
   if (!IS_PRODUCTION) {
-    console.log('━'.repeat(60))
-    console.log('📧 SWAP MESSAGE NOTIFICATION (DEV MODE - NOT SENT)')
-    console.log('━'.repeat(60))
-    console.log(`To: ${params.recipientEmail}`)
-    console.log(`Subject: ${subject}`)
-    console.log('━'.repeat(60))
+    if (process.env.NODE_ENV === 'development') {
+      console.log('SWAP MESSAGE NOTIFICATION (DEV MODE - NOT SENT):', subject)
+    }
     return
   }
 
@@ -87,11 +93,7 @@ export async function notifySwapMessageRecipient(params: {
       subject,
       html,
     })
-
-    console.log(`✅ Swap message notification sent to ${params.recipientEmail}`)
   } catch (error) {
-    // Best-effort: a failed notification email should never fail the
-    // message send itself.
-    console.error(`❌ Failed to send swap message notification to ${params.recipientEmail}:`, error)
+    console.error('Failed to send swap message notification email:', error instanceof Error ? error.message : 'Unknown error')
   }
 }

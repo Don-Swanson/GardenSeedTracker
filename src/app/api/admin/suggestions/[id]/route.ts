@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { getServerSession } from 'next-auth'
-import { authOptions } from '@/lib/auth'
+import { getAdminSession } from '@/lib/auth'
 import { prisma } from '@/lib/prisma'
 import { createAuditLog } from '@/lib/audit'
 
@@ -10,8 +9,8 @@ export async function GET(
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    const session = await getServerSession(authOptions)
-    if (!session?.user || session.user.role !== 'admin') {
+    const session = await getAdminSession()
+    if (!session?.user?.id) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 403 })
     }
 
@@ -46,8 +45,8 @@ export async function PATCH(
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    const session = await getServerSession(authOptions)
-    if (!session?.user || session.user.role !== 'admin') {
+    const session = await getAdminSession()
+    if (!session?.user?.id) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 403 })
     }
 
@@ -128,30 +127,45 @@ export async function PATCH(
   }
 }
 
-// DELETE /api/admin/suggestions/[id] - Delete a suggestion
+// DELETE /api/admin/suggestions/[id] - Delete a suggestion (with audit log)
 export async function DELETE(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    const session = await getServerSession(authOptions)
-    if (!session?.user || session.user.role !== 'admin') {
+    const session = await getAdminSession()
+    if (!session?.user?.id) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 403 })
     }
 
     const { id } = await params
 
     const suggestion = await prisma.plantSuggestion.findUnique({
-      where: { id }
+      where: { id },
     })
 
     if (!suggestion) {
       return NextResponse.json({ error: 'Suggestion not found' }, { status: 404 })
     }
 
-    await prisma.plantSuggestion.delete({
-      where: { id }
-    })
+    await prisma.$transaction([
+      prisma.plantSuggestion.delete({ where: { id } }),
+      prisma.adminAuditLog.create({
+        data: {
+          adminId: session.user.id,
+          adminEmail: session.user.email || '',
+          action: 'delete_suggestion',
+          targetType: 'suggestion',
+          targetId: id,
+          targetEmail: suggestion.userEmail,
+          details: JSON.stringify({
+            plantId: suggestion.plantId,
+            section: suggestion.section,
+            suggestionType: suggestion.suggestionType,
+          }),
+        },
+      }),
+    ])
 
     return NextResponse.json({ success: true })
   } catch (error) {

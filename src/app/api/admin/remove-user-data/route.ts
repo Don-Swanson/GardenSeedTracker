@@ -1,158 +1,107 @@
 import { NextResponse } from 'next/server'
-import { getServerSession } from 'next-auth'
-import { authOptions } from '@/lib/auth'
+import { getAdminSession } from '@/lib/auth'
 import { prisma } from '@/lib/prisma'
-import { createAuditLog, getRequestMetadata } from '@/lib/audit'
+import { getRequestMetadata } from '@/lib/audit'
+import { sanitizeEmail, sanitizeText, MAX_LENGTHS } from '@/lib/validation'
 
-// Types of data that can be removed
-type DataType = 'plantings' | 'seeds' | 'wishlist' | 'images' | 'locations' | 'pro-data' | 'all'
+const VALID_DATA_TYPES = ['plantings', 'seeds', 'wishlist', 'images', 'locations', 'pro-data', 'all'] as const
+type DataType = typeof VALID_DATA_TYPES[number]
 
-// Admin-only endpoint to remove user data
+// Admin-only endpoint to remove user data atomically with audit log
 // POST /api/admin/remove-user-data
 export async function POST(request: Request) {
   try {
-    const session = await getServerSession(authOptions)
+    const session = await getAdminSession()
     if (!session?.user?.id) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-    }
-
-    // Check if current user is an admin
-    const adminUser = await prisma.user.findUnique({
-      where: { id: session.user.id },
-      select: { role: true, email: true },
-    })
-
-    if (!adminUser || adminUser.role !== 'admin') {
-      return NextResponse.json(
-        { error: 'Admin access required' },
-        { status: 403 }
-      )
+      return NextResponse.json({ error: 'Admin access required' }, { status: 403 })
     }
 
     const body = await request.json()
-    const { userEmail, userId, dataTypes, reason } = body as {
-      userEmail?: string
-      userId?: string
-      dataTypes: DataType[]
-      reason: string
+    const userId = typeof body?.userId === 'string' ? body.userId.trim() : ''
+    const userEmail = typeof body?.userEmail === 'string' ? sanitizeEmail(body.userEmail) : null
+    const reason = sanitizeText(body?.reason, MAX_LENGTHS.mediumText)
+    const rawDataTypes = Array.isArray(body?.dataTypes) ? body.dataTypes : []
+    const dataTypes = rawDataTypes.filter((t: unknown): t is DataType => typeof t === 'string' && VALID_DATA_TYPES.includes(t as DataType))
+
+    if ((userId && userEmail) || (!userId && !userEmail)) {
+      return NextResponse.json({ error: 'Provide exactly one of userId or valid userEmail' }, { status: 400 })
     }
 
-    if (!userEmail && !userId) {
-      return NextResponse.json(
-        { error: 'Either userEmail or userId is required' },
-        { status: 400 }
-      )
-    }
-
-    if (!dataTypes || !Array.isArray(dataTypes) || dataTypes.length === 0) {
-      return NextResponse.json(
-        { error: 'dataTypes array is required' },
-        { status: 400 }
-      )
+    if (dataTypes.length === 0) {
+      return NextResponse.json({ error: 'dataTypes array is required' }, { status: 400 })
     }
 
     if (!reason) {
-      return NextResponse.json(
-        { error: 'reason is required for audit purposes' },
-        { status: 400 }
-      )
+      return NextResponse.json({ error: 'A non-empty string reason is required for audit purposes' }, { status: 400 })
     }
 
-    // Find the target user
     const targetUser = await prisma.user.findFirst({
-      where: userId ? { id: userId } : { email: userEmail },
+      where: userId ? { id: userId } : { email: userEmail! },
       select: { id: true, email: true, name: true },
     })
 
     if (!targetUser) {
-      return NextResponse.json(
-        { error: 'User not found' },
-        { status: 404 }
-      )
+      return NextResponse.json({ error: 'User not found' }, { status: 404 })
     }
 
-    // Track what was deleted
-    const deletedCounts: Record<string, number> = {}
-
-    // Helper to check if a type should be deleted
-    const shouldDelete = (type: DataType) => 
+    const { ipAddress, userAgent } = getRequestMetadata(request)
+    const shouldDelete = (type: DataType) =>
       dataTypes.includes(type) || dataTypes.includes('all') || dataTypes.includes('pro-data')
 
-    // Delete plantings and their events
-    if (shouldDelete('plantings') || dataTypes.includes('all')) {
-      // First delete planting events
-      const plantingEvents = await prisma.plantingEvent.deleteMany({
-        where: {
-          planting: {
-            userId: targetUser.id,
-          },
+    const deletedCounts = await prisma.$transaction(async tx => {
+      const counts: Record<string, number> = {}
+
+      if (shouldDelete('plantings')) {
+        const plantingEvents = await tx.plantingEvent.deleteMany({
+          where: { planting: { userId: targetUser.id } },
+        })
+        counts['plantingEvents'] = plantingEvents.count
+        const plantings = await tx.planting.deleteMany({ where: { userId: targetUser.id } })
+        counts['plantings'] = plantings.count
+      }
+
+      if (shouldDelete('locations')) {
+        const locations = await tx.gardenLocation.deleteMany({ where: { userId: targetUser.id } })
+        counts['gardenLocations'] = locations.count
+      }
+
+      if (dataTypes.includes('seeds') || dataTypes.includes('all')) {
+        const seeds = await tx.seed.deleteMany({ where: { userId: targetUser.id } })
+        counts['seeds'] = seeds.count
+      }
+
+      if (dataTypes.includes('wishlist') || dataTypes.includes('all')) {
+        const wishlist = await tx.wishlistItem.deleteMany({ where: { userId: targetUser.id } })
+        counts['wishlistItems'] = wishlist.count
+      }
+
+      if (dataTypes.includes('all')) {
+        const settings = await tx.userSettings.deleteMany({ where: { userId: targetUser.id } })
+        counts['settings'] = settings.count
+      }
+
+      if (shouldDelete('pro-data')) {
+        const requests = await tx.plantRequest.deleteMany({ where: { userId: targetUser.id } })
+        counts['plantRequests'] = requests.count
+      }
+
+      // Commit deletions and audit record together so destructive mutations never commit without an audit trail
+      await tx.adminAuditLog.create({
+        data: {
+          adminId: session.user.id,
+          adminEmail: session.user.email || '',
+          action: 'delete_user_data',
+          targetType: 'user',
+          targetId: targetUser.id,
+          targetEmail: targetUser.email,
+          reason,
+          details: JSON.stringify({ dataTypes, deletedCounts: counts }),
+          ipAddress,
+          userAgent,
         },
       })
-      deletedCounts['plantingEvents'] = plantingEvents.count
 
-      // Then delete plantings
-      const plantings = await prisma.planting.deleteMany({
-        where: { userId: targetUser.id },
-      })
-      deletedCounts['plantings'] = plantings.count
-    }
-
-    // Delete garden locations
-    if (shouldDelete('locations') || dataTypes.includes('all')) {
-      const locations = await prisma.gardenLocation.deleteMany({
-        where: { userId: targetUser.id },
-      })
-      deletedCounts['gardenLocations'] = locations.count
-    }
-
-    // Delete seeds (only if explicitly requested or 'all')
-    if (dataTypes.includes('seeds') || dataTypes.includes('all')) {
-      const seeds = await prisma.seed.deleteMany({
-        where: { userId: targetUser.id },
-      })
-      deletedCounts['seeds'] = seeds.count
-    }
-
-    // Delete wishlist items (only if explicitly requested or 'all')
-    if (dataTypes.includes('wishlist') || dataTypes.includes('all')) {
-      const wishlist = await prisma.wishlistItem.deleteMany({
-        where: { userId: targetUser.id },
-      })
-      deletedCounts['wishlistItems'] = wishlist.count
-    }
-
-    // Delete user settings
-    if (dataTypes.includes('all')) {
-      const settings = await prisma.userSettings.deleteMany({
-        where: { userId: targetUser.id },
-      })
-      deletedCounts['settings'] = settings.count
-    }
-
-    // Delete plant requests
-    if (shouldDelete('pro-data') || dataTypes.includes('all')) {
-      const requests = await prisma.plantRequest.deleteMany({
-        where: { userId: targetUser.id },
-      })
-      deletedCounts['plantRequests'] = requests.count
-    }
-
-    // Create audit log entry
-    const { ipAddress, userAgent } = getRequestMetadata(request)
-    await createAuditLog({
-      adminId: session.user.id,
-      adminEmail: adminUser.email!,
-      action: 'delete_user_data',
-      targetType: 'user',
-      targetId: targetUser.id,
-      targetEmail: targetUser.email,
-      reason,
-      details: {
-        dataTypes,
-        deletedCounts,
-      },
-      ipAddress,
-      userAgent,
+      return counts
     })
 
     return NextResponse.json({
@@ -163,63 +112,56 @@ export async function POST(request: Request) {
         name: targetUser.name,
       },
       deletedCounts,
-      removedBy: adminUser.email,
+      removedBy: session.user.email,
       reason,
       timestamp: new Date().toISOString(),
     })
   } catch (error) {
     console.error('Failed to remove user data:', error)
-    return NextResponse.json(
-      { error: 'Failed to remove user data' },
-      { status: 500 }
-    )
+    return NextResponse.json({ error: 'Failed to remove user data' }, { status: 500 })
   }
 }
 
-// GET - List users for admin review
+// GET - List users for admin review (bounded)
 export async function GET(request: Request) {
   try {
-    const session = await getServerSession(authOptions)
+    const session = await getAdminSession()
     if (!session?.user?.id) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
+      return NextResponse.json({ error: 'Admin access required' }, { status: 403 })
     }
 
-    // Check if current user is an admin
-    const adminUser = await prisma.user.findUnique({
-      where: { id: session.user.id },
-      select: { role: true },
-    })
+    const { searchParams } = new URL(request.url)
+    const page = Math.max(1, parseInt(searchParams.get('page') || '1', 10) || 1)
+    const limit = Math.min(100, Math.max(1, parseInt(searchParams.get('limit') || '50', 10) || 50))
 
-    if (!adminUser || adminUser.role !== 'admin') {
-      return NextResponse.json(
-        { error: 'Admin access required' },
-        { status: 403 }
-      )
-    }
-
-    // Find all users with their data counts
-    const users = await prisma.user.findMany({
-      select: {
-        id: true,
-        email: true,
-        name: true,
-        createdAt: true,
-        _count: {
-          select: {
-            seeds: true,
-            plantings: true,
-            wishlistItems: true,
-            gardenLocations: true,
+    const [users, total] = await Promise.all([
+      prisma.user.findMany({
+        select: {
+          id: true,
+          email: true,
+          name: true,
+          createdAt: true,
+          _count: {
+            select: {
+              seeds: true,
+              plantings: true,
+              wishlistItems: true,
+              gardenLocations: true,
+            },
           },
         },
-      },
-      orderBy: {
-        createdAt: 'desc',
-      },
-    })
+        orderBy: { createdAt: 'desc' },
+        skip: (page - 1) * limit,
+        take: limit,
+      }),
+      prisma.user.count(),
+    ])
 
     return NextResponse.json({
       count: users.length,
+      total,
+      page,
+      limit,
       users: users.map(user => ({
         id: user.id,
         email: user.email,
@@ -230,9 +172,6 @@ export async function GET(request: Request) {
     })
   } catch (error) {
     console.error('Failed to list users:', error)
-    return NextResponse.json(
-      { error: 'Failed to list users' },
-      { status: 500 }
-    )
+    return NextResponse.json({ error: 'Failed to list users' }, { status: 500 })
   }
 }

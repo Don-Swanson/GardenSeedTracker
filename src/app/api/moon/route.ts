@@ -11,107 +11,128 @@ interface MoonApiResponse {
   date: string
 }
 
-// Cache moon data for 6 hours
+// Bounded cache (max 400 dates) for 6 hours to prevent OOM DoS
 const cache = new Map<string, { data: MoonApiResponse; timestamp: number }>()
-const CACHE_DURATION = 6 * 60 * 60 * 1000 // 6 hours
+const CACHE_DURATION = 6 * 60 * 60 * 1000
+const MAX_CACHE_ENTRIES = 400
+const ISO_DATE_REGEX = /^(\d{4})-(\d{2})-(\d{2})$/
+
+function parseStrictDate(raw: string | null): string | null {
+  const value = (raw || new Date().toISOString().split('T')[0]).trim()
+  const match = ISO_DATE_REGEX.exec(value)
+  if (!match) return null
+  const year = Number(match[1])
+  const month = Number(match[2])
+  const day = Number(match[3])
+  if (year < 1900 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) {
+    return null
+  }
+  const d = new Date(Date.UTC(year, month - 1, day))
+  if (d.getUTCFullYear() !== year || d.getUTCMonth() + 1 !== month || d.getUTCDate() !== day) {
+    return null
+  }
+  return value
+}
+
+function setBoundedCache(key: string, data: MoonApiResponse) {
+  if (cache.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = cache.keys().next().value
+    if (oldestKey !== undefined) cache.delete(oldestKey)
+  }
+  cache.set(key, { data, timestamp: Date.now() })
+}
 
 export async function GET(request: Request) {
   const { searchParams } = new URL(request.url)
-  const dateParam = searchParams.get('date') || new Date().toISOString().split('T')[0]
-  
-  // Check cache first
+  const dateParam = parseStrictDate(searchParams.get('date'))
+
+  if (!dateParam) {
+    return NextResponse.json({ error: 'Invalid date format. Expected YYYY-MM-DD (1900-2100).' }, { status: 400 })
+  }
+
   const cached = cache.get(dateParam)
   if (cached && Date.now() - cached.timestamp < CACHE_DURATION) {
     return NextResponse.json(cached.data, {
       headers: {
-        'Cache-Control': 'public, s-maxage=3600, stale-while-revalidate=7200'
-      }
+        'Cache-Control': 'public, s-maxage=3600, stale-while-revalidate=7200',
+      },
     })
   }
-  
-  // Try ipgeolocation.io API v2
+
   const IPGEO_API_KEY = process.env.IPGEO_API_KEY
-  
+
   if (IPGEO_API_KEY) {
     try {
-      // Use v2 endpoint with default location (New York)
-      const response = await fetch(
-        `https://api.ipgeolocation.io/v2/astronomy?apiKey=${IPGEO_API_KEY}&lat=40.7128&long=-74.0060&date=${dateParam}`,
-        { 
-          signal: AbortSignal.timeout(5000),
-          cache: 'no-store' 
-        }
-      )
-      
+      const upstream = new URL('https://api.ipgeolocation.io/v2/astronomy')
+      upstream.searchParams.set('apiKey', IPGEO_API_KEY)
+      upstream.searchParams.set('lat', '40.7128')
+      upstream.searchParams.set('long', '-74.0060')
+      upstream.searchParams.set('date', dateParam)
+
+      const response = await fetch(upstream.toString(), {
+        signal: AbortSignal.timeout(5000),
+        redirect: 'error',
+        cache: 'no-store',
+      })
+
       if (response.ok) {
         const data = await response.json()
-        
-        // v2 API nests data under "astronomy" object
         const astronomy = data.astronomy || data
-        
-        // moon_illumination_percentage is a string, can be negative for waning phases
         const rawIllumination = astronomy.moon_illumination_percentage
         const illumination = typeof rawIllumination === 'string'
           ? Math.abs(parseFloat(rawIllumination))
           : typeof rawIllumination === 'number'
             ? Math.abs(rawIllumination)
             : 0
-        
+
         const result: MoonApiResponse = {
-          moon_phase: astronomy.moon_phase || 'Unknown',
-          moon_illumination: String(Math.round(illumination)),
+          moon_phase: typeof astronomy.moon_phase === 'string' ? astronomy.moon_phase : 'Unknown',
+          moon_illumination: String(Number.isFinite(illumination) ? Math.round(illumination) : 0),
           source: 'ipgeolocation',
-          date: dateParam
+          date: dateParam,
         }
-        
-        // Cache the result
-        cache.set(dateParam, { data: result, timestamp: Date.now() })
-        
+
+        setBoundedCache(dateParam, result)
+
         return NextResponse.json(result, {
           headers: {
-            'Cache-Control': 'public, s-maxage=3600, stale-while-revalidate=7200'
-          }
+            'Cache-Control': 'public, s-maxage=3600, stale-while-revalidate=7200',
+          },
         })
       }
-    } catch (error) {
-      console.error('ipgeolocation.io API error:', error)
+    } catch {
+      // Do not log raw error object/URL which could contain IPGEO_API_KEY
+      console.error('ipgeolocation.io API request failed; falling back to local calculation')
     }
   }
-  
-  // Fallback to calculation
-  const calculatedData = calculateMoonPhase(new Date(dateParam))
-  
+
+  const calculatedData = calculateMoonPhase(new Date(`${dateParam}T00:00:00Z`))
+
   const result: MoonApiResponse = {
     moon_phase: calculatedData.phase,
     moon_illumination: String(calculatedData.illumination),
     source: 'calculated',
-    date: dateParam
+    date: dateParam,
   }
-  
-  // Cache the result
-  cache.set(dateParam, { data: result, timestamp: Date.now() })
-  
+
+  setBoundedCache(dateParam, result)
+
   return NextResponse.json(result, {
     headers: {
-      'Cache-Control': 'public, s-maxage=3600, stale-while-revalidate=7200'
-    }
+      'Cache-Control': 'public, s-maxage=3600, stale-while-revalidate=7200',
+    },
   })
 }
 
-// Accurate calculation using known new moon reference
 function calculateMoonPhase(date: Date): { phase: string; illumination: number } {
-  // Reference: New Moon on January 6, 2000, 18:14 UTC
   const KNOWN_NEW_MOON = new Date(Date.UTC(2000, 0, 6, 18, 14, 0))
   const SYNODIC_MONTH = 29.53058867
-  
+
   const daysSinceNewMoon = (date.getTime() - KNOWN_NEW_MOON.getTime()) / (1000 * 60 * 60 * 24)
   const lunarCycles = daysSinceNewMoon / SYNODIC_MONTH
   const cyclePosition = lunarCycles - Math.floor(lunarCycles)
-  
-  // Illumination using cosine for smoother accuracy
   const illumination = Math.round((1 - Math.cos(cyclePosition * 2 * Math.PI)) / 2 * 100)
-  
-  // Phase name based on cycle position
+
   let phase: string
   if (cyclePosition < 0.0625) phase = 'New Moon'
   else if (cyclePosition < 0.1875) phase = 'Waxing Crescent'
@@ -122,6 +143,6 @@ function calculateMoonPhase(date: Date): { phase: string; illumination: number }
   else if (cyclePosition < 0.8125) phase = 'Last Quarter'
   else if (cyclePosition < 0.9375) phase = 'Waning Crescent'
   else phase = 'New Moon'
-  
+
   return { phase, illumination }
 }

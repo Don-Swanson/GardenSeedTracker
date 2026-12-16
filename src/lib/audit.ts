@@ -13,6 +13,7 @@ export type AuditAction =
   | 'delete_user_wishlist'
   | 'approve_suggestion'
   | 'reject_suggestion'
+  | 'delete_suggestion'
   | 'approve_plant_request'
   | 'reject_plant_request'
   | 'edit_plant_request'

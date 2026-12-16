@@ -1,7 +1,7 @@
 import { prisma } from '@/lib/prisma'
 import { NextResponse } from 'next/server'
 import { getAuthSession } from '@/lib/auth'
-import { sanitizeUrl } from '@/lib/validation'
+import { sanitizeUrl, sanitizeText, sanitizeNumber, sanitizeInteger, MAX_LENGTHS } from '@/lib/validation'
 
 export async function GET(
   request: Request,
@@ -66,17 +66,19 @@ export async function PUT(
     const item = await prisma.wishlistItem.update({
       where: { id },
       data: {
-        customPlantName: data.name || data.customPlantName,
-        plantTypeId: data.plantTypeId,
-        variety: data.variety,
-        brand: data.brand,
-        estimatedPrice: data.estimatedPrice,
-        priority: data.priority,
+        customPlantName: (data.name === undefined && data.customPlantName === undefined)
+          ? undefined
+          : sanitizeText(data.name || data.customPlantName, MAX_LENGTHS.name),
+        plantTypeId: data.plantTypeId === undefined ? undefined : sanitizeText(data.plantTypeId, MAX_LENGTHS.name),
+        variety: data.variety === undefined ? undefined : sanitizeText(data.variety, MAX_LENGTHS.name),
+        brand: data.brand === undefined ? undefined : sanitizeText(data.brand, MAX_LENGTHS.name),
+        estimatedPrice: data.estimatedPrice === undefined ? undefined : sanitizeNumber(data.estimatedPrice, 0, 100000),
+        priority: data.priority === undefined ? undefined : (sanitizeInteger(data.priority, 1, 5) ?? existing.priority),
         sourceUrl: data.sourceUrl === undefined ? undefined : sanitizeUrl(data.sourceUrl),
-        notes: data.notes,
-        purchased: data.purchased,
-        indoorStartWeeks: data.indoorStartWeeks,
-        outdoorStartWeeks: data.outdoorStartWeeks,
+        notes: data.notes === undefined ? undefined : sanitizeText(data.notes, MAX_LENGTHS.notes),
+        purchased: typeof data.purchased === 'boolean' ? data.purchased : undefined,
+        indoorStartWeeks: data.indoorStartWeeks === undefined ? undefined : sanitizeInteger(data.indoorStartWeeks, 0, 20),
+        outdoorStartWeeks: data.outdoorStartWeeks === undefined ? undefined : sanitizeInteger(data.outdoorStartWeeks, -10, 20),
       },
     })
 

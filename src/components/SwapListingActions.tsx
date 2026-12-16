@@ -82,6 +82,14 @@ export default function SwapListingActions({ listingId, status, plantName, seed 
     )
   }
 
+  if (status === 'hidden') {
+    return (
+      <p className="text-xs text-red-600 dark:text-red-400">
+        This listing was hidden by a moderator and cannot be reactivated or deleted.
+      </p>
+    )
+  }
+
   return (
     <div className="flex flex-wrap gap-2">
       {status !== 'completed' && (

@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma'
 import { getAuthSession } from '@/lib/auth'
+import { coarseActivityLabel } from '@/lib/swap'
 
-// GET /api/swap/threads/[id] - conversation detail; marks it read for the caller
+// GET /api/swap/threads/[id] - read-only conversation detail (marking read is POST /read)
 export async function GET(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   try {
     const session = await getAuthSession()
@@ -16,8 +17,8 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
       where: { id },
       include: {
         listing: { select: { id: true, customPlantName: true, type: true, status: true, plantType: { select: { name: true } } } },
-        initiator: { select: { id: true, username: true, name: true, lastActiveAt: true } },
-        owner: { select: { id: true, username: true, name: true, lastActiveAt: true } },
+        initiator: { select: { id: true, username: true, lastActiveAt: true } },
+        owner: { select: { id: true, username: true, lastActiveAt: true } },
         messages: { orderBy: { createdAt: 'asc' } },
       },
     })
@@ -27,15 +28,16 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
     }
 
     const isInitiator = thread.initiatorId === userId
-    await prisma.swapThread.update({
-      where: { id },
-      data: isInitiator ? { initiatorLastReadAt: new Date() } : { ownerLastReadAt: new Date() },
-    })
+    const rawOther = isInitiator ? thread.owner : thread.initiator
 
     return NextResponse.json({
       id: thread.id,
       listing: thread.listing,
-      otherUser: isInitiator ? thread.owner : thread.initiator,
+      otherUser: {
+        id: rawOther.id,
+        username: rawOther.username,
+        activityLabel: coarseActivityLabel(rawOther.lastActiveAt),
+      },
       messages: thread.messages,
     })
   } catch (error) {

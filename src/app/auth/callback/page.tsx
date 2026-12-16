@@ -11,30 +11,11 @@ import { Loader2 } from 'lucide-react'
 function AuthCallbackPageContent() {
   const searchParams = useSearchParams()
   const router = useRouter()
-  const remember = searchParams.get('remember') === 'true'
   const callbackUrl = safeCallbackPath(searchParams.get('callbackUrl'))
 
   useEffect(() => {
-    async function handleCallback() {
-      // Extend session if remember me was selected
-      if (remember) {
-        try {
-          await fetch('/api/auth/extend-session', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ remember: true }),
-          })
-        } catch (error) {
-          console.error('Failed to extend session:', error)
-        }
-      }
-      
-      // Redirect to the callback URL
-      router.push(callbackUrl)
-    }
-    
-    handleCallback()
-  }, [remember, callbackUrl, router])
+    router.push(callbackUrl)
+  }, [callbackUrl, router])
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-garden-50 to-garden-100 flex items-center justify-center p-4">

@@ -4,8 +4,11 @@ export function isTrustedMutation(request: Request, configuredUrl = process.env.
   const origin = request.headers.get('origin')
   if (request.headers.get('sec-fetch-site') === 'cross-site') return false
   if (origin) {
+    // In production, fail closed when NEXTAUTH_URL is unset rather than trusting Host-derived request.url.
+    const expectedBase = configuredUrl || (process.env.NODE_ENV === 'production' ? '' : request.url)
+    if (!expectedBase) return false
     try {
-      return new URL(origin).origin === new URL(configuredUrl || request.url).origin && origin !== 'null'
+      return new URL(origin).origin === new URL(expectedBase).origin && origin !== 'null'
     } catch {
       return false
     }

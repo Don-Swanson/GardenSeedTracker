@@ -671,7 +671,7 @@ export default function PlantDetailPage() {
                             </ul>
                           </div>
                         )}
-                        {craft.link && (
+                        {craft.link && /^https?:\/\//i.test(craft.link) && (
                           <a 
                             href={craft.link} 
                             target="_blank" 

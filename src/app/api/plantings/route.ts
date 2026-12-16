@@ -1,6 +1,9 @@
 import { prisma } from '@/lib/prisma'
 import { NextResponse } from 'next/server'
 import { getAuthSession } from '@/lib/auth'
+import { sanitizeText, sanitizeInteger, validateEnum, MAX_LENGTHS } from '@/lib/validation'
+
+const PLANTING_STATUSES = ['planted', 'germinated', 'growing', 'harvested', 'failed'] as const
 
 export async function GET() {
   try {
@@ -58,22 +61,33 @@ export async function POST(request: Request) {
       }
     }
 
+    const locationName = sanitizeText(data.location || data.locationName, MAX_LENGTHS.name) || 'Garden'
+    const quantityPlanted = sanitizeInteger(data.quantityPlanted, 1, 1000000) ?? 1
+    const status = validateEnum(data.status, PLANTING_STATUSES, 'planted')
+    const notes = sanitizeText(data.notes, MAX_LENGTHS.notes)
+    const method = sanitizeText(data.method, MAX_LENGTHS.shortText)
+    const initialNotes = sanitizeText(data.initialNotes, MAX_LENGTHS.notes)
+    const parsedDate = data.plantingDate ? new Date(data.plantingDate) : new Date()
+    if (isNaN(parsedDate.getTime())) {
+      return NextResponse.json({ error: 'Invalid planting date' }, { status: 400 })
+    }
+
     const planting = await prisma.planting.create({
       data: {
         seedId: data.seedId,
         userId: session.user.id, // Secure: use authenticated user ID
-        locationName: data.location || data.locationName,
-        locationId: data.locationId,
-        quantityPlanted: data.quantityPlanted || 1,
-        status: data.status || 'planted',
-        notes: data.notes,
+        locationName,
+        locationId: data.locationId || null,
+        quantityPlanted,
+        status,
+        notes,
         // Create initial planting event
         plantingEvents: {
           create: {
-            date: new Date(data.plantingDate),
-            quantity: data.quantityPlanted || 1,
-            method: data.method,
-            notes: data.initialNotes,
+            date: parsedDate,
+            quantity: quantityPlanted,
+            method,
+            notes: initialNotes,
           },
         },
       },

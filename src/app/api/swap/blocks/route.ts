@@ -13,7 +13,7 @@ export async function GET() {
 
     const blocks = await prisma.userBlock.findMany({
       where: { blockerId: session.user.id },
-      include: { blocked: { select: { id: true, username: true, name: true } } },
+      include: { blocked: { select: { id: true, username: true } } },
       orderBy: { createdAt: 'desc' },
     })
 

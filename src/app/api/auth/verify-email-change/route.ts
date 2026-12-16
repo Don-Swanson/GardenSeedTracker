@@ -1,74 +1,127 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma'
+import { hashToken } from '@/lib/auth'
+import { checkRateLimit, getClientIp } from '@/lib/validation'
 
-// GET /api/auth/verify-email-change - Verify and complete email change
+// GET /api/auth/verify-email-change - Read-only redirect to confirmation page.
+// Never mutates state on GET so email link scanners/prefetchers cannot auto-complete changes.
 export async function GET(req: NextRequest) {
+  const { searchParams } = new URL(req.url)
+  const token = searchParams.get('token')
+  if (!token || token.length > 256) {
+    return NextResponse.redirect(new URL('/settings?error=invalid_token', req.url))
+  }
+  const confirmUrl = new URL('/auth/verify-email-change', req.url)
+  confirmUrl.searchParams.set('token', token)
+  return NextResponse.redirect(confirmUrl)
+}
+
+// POST /api/auth/verify-email-change - Atomically verify and complete email change
+export async function POST(req: NextRequest) {
   try {
-    const { searchParams } = new URL(req.url)
-    const token = searchParams.get('token')
-
-    if (!token) {
-      return NextResponse.redirect(new URL('/settings?error=invalid_token', req.url))
+    const ip = getClientIp(req)
+    const rateLimit = checkRateLimit(`verify-email-change:${ip}`, 10, 15 * 60 * 1000)
+    if (!rateLimit.allowed) {
+      return NextResponse.json({ error: 'Too many verification attempts. Please try again later.' }, { status: 429 })
     }
 
-    // Find user with this token
-    const user = await prisma.user.findFirst({
-      where: {
-        emailChangeToken: token,
-        emailChangeExpires: { gt: new Date() },
-        pendingEmail: { not: null },
-      },
-      select: {
-        id: true,
-        email: true,
-        pendingEmail: true,
+    const body = await req.json().catch(() => null)
+    const token = typeof body?.token === 'string' ? body.token.trim() : ''
+    if (!token || token.length > 256) {
+      return NextResponse.json({ error: 'Invalid verification token' }, { status: 400 })
+    }
+
+    const tokenHash = hashToken(token)
+    const now = new Date()
+
+    const outcome = await prisma.$transaction(async tx => {
+      const user = await tx.user.findFirst({
+        where: {
+          emailChangeToken: tokenHash,
+          emailChangeExpires: { gt: now },
+          pendingEmail: { not: null },
+        },
+        select: {
+          id: true,
+          email: true,
+          pendingEmail: true,
+        },
+      })
+
+      if (!user || !user.pendingEmail) {
+        return { status: 'expired' as const }
       }
-    })
 
-    if (!user || !user.pendingEmail) {
-      return NextResponse.redirect(new URL('/settings?error=expired_token', req.url))
-    }
+      const oldEmail = user.email
+      const newEmail = user.pendingEmail
 
-    // Check if new email is still available
-    const existingUser = await prisma.user.findUnique({
-      where: { email: user.pendingEmail },
-      select: { id: true }
-    })
+      const existingUser = await tx.user.findUnique({
+        where: { email: newEmail },
+        select: { id: true },
+      })
 
-    if (existingUser) {
-      // Clear pending email since it's now taken
-      await prisma.user.update({
-        where: { id: user.id },
+      if (existingUser) {
+        // Only clear pending state if it still matches this exact token
+        await tx.user.updateMany({
+          where: { id: user.id, emailChangeToken: tokenHash },
+          data: {
+            pendingEmail: null,
+            emailChangeToken: null,
+            emailChangeExpires: null,
+          },
+        })
+        return { status: 'email_taken' as const }
+      }
+
+      // Atomic consumption guarded by user ID, token digest, pending email, and expiry
+      const updated = await tx.user.updateMany({
+        where: {
+          id: user.id,
+          emailChangeToken: tokenHash,
+          pendingEmail: newEmail,
+          emailChangeExpires: { gt: now },
+        },
         data: {
+          email: newEmail,
           pendingEmail: null,
           emailChangeToken: null,
           emailChangeExpires: null,
-        }
+          emailVerified: now,
+          sessionVersion: { increment: 1 },
+        },
       })
-      return NextResponse.redirect(new URL('/settings?error=email_taken', req.url))
-    }
 
-    const oldEmail = user.email
-    const newEmail = user.pendingEmail
-
-    // Update email
-    await prisma.user.update({
-      where: { id: user.id },
-      data: {
-        email: newEmail,
-        pendingEmail: null,
-        emailChangeToken: null,
-        emailChangeExpires: null,
-        emailVerified: new Date(), // Mark as verified
+      if (updated.count === 0) {
+        return { status: 'expired' as const }
       }
+
+      // Purge any outstanding magic links for old or new email addresses
+      await tx.verificationToken.deleteMany({
+        where: { identifier: { in: [oldEmail, newEmail] } },
+      })
+
+      // Keep admin notification email synced if linked by userId
+      await tx.adminNotificationSettings.updateMany({
+        where: { userId: user.id },
+        data: { adminEmail: newEmail },
+      })
+
+      return { status: 'ok' as const, userId: user.id }
     })
 
-    console.log(`✅ Email changed from ${oldEmail} to ${newEmail} for user ${user.id}`)
+    if (outcome.status === 'expired') {
+      return NextResponse.json({ error: 'Verification link is invalid or has expired' }, { status: 400 })
+    }
+    if (outcome.status === 'email_taken') {
+      return NextResponse.json({ error: 'This email is already in use by another account' }, { status: 409 })
+    }
 
-    // Redirect to settings with success message
-    return NextResponse.redirect(new URL('/settings?emailChanged=true', req.url))
+    return NextResponse.json({
+      success: true,
+      message: 'Email updated. Please sign in again with your new email address.',
+    })
   } catch (error) {
     console.error('Error verifying email change:', error)
-    return NextResponse.redirect(new URL('/settings?error=verification_failed', req.url))
+    return NextResponse.json({ error: 'Failed to verify email change' }, { status: 500 })
   }
 }

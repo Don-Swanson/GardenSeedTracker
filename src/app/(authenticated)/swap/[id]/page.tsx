@@ -1,7 +1,7 @@
 import { prisma } from '@/lib/prisma'
 import { getAuthSession } from '@/lib/auth'
 import { haversineMiles } from '@/lib/geo'
-import { coarseActivityLabel } from '@/lib/swap'
+import { coarseActivityLabel, coarsenDistanceMiles, isBlockedEitherWay } from '@/lib/swap'
 import Link from 'next/link'
 import { notFound } from 'next/navigation'
 import { ArrowLeft, MapPin, Truck, Package2 } from 'lucide-react'
@@ -23,7 +23,7 @@ export default async function SwapListingDetailPage({ params }: { params: Promis
     prisma.swapListing.findUnique({
       where: { id },
       include: {
-        user: { select: { id: true, username: true, name: true, lastActiveAt: true } },
+        user: { select: { id: true, username: true, lastActiveAt: true } },
         plantType: { select: { id: true, name: true, category: true } },
         seed: { select: { id: true, quantity: true, quantityUnit: true } },
       },
@@ -32,13 +32,16 @@ export default async function SwapListingDetailPage({ params }: { params: Promis
   ])
 
   const isOwner = listing?.userId === session.user.id
-  if (!listing || (listing.status === 'hidden' && !isOwner)) {
+  if (!listing || listing.status === 'deleted' || (listing.status === 'hidden' && !isOwner)) {
+    notFound()
+  }
+  if (!isOwner && await isBlockedEitherWay(prisma, session.user.id, listing.userId)) {
     notFound()
   }
 
   const plantName = listing.plantType?.name || listing.customPlantName || 'Unknown Plant'
   const distanceMiles = (viewerSettings?.latitude != null && viewerSettings?.longitude != null && listing.latitude != null && listing.longitude != null)
-    ? Math.round(haversineMiles(viewerSettings.latitude, viewerSettings.longitude, listing.latitude, listing.longitude))
+    ? coarsenDistanceMiles(haversineMiles(viewerSettings.latitude, viewerSettings.longitude, listing.latitude, listing.longitude))
     : null
 
   const statusBadge: Record<string, string> = {

@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { getServerSession } from 'next-auth'
-import { authOptions } from '@/lib/auth'
+import { getAdminSession } from '@/lib/auth'
 import { prisma } from '@/lib/prisma'
 import { createAuditLog } from '@/lib/audit'
 import { sanitizeText, MAX_LENGTHS } from '@/lib/validation'
@@ -8,8 +7,8 @@ import { sanitizeText, MAX_LENGTHS } from '@/lib/validation'
 // PATCH /api/admin/swap/reports/[id] - resolve or dismiss a report, optionally hiding the listing
 export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   try {
-    const session = await getServerSession(authOptions)
-    if (!session?.user || session.user.role !== 'admin') {
+    const session = await getAdminSession()
+    if (!session?.user?.id) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 403 })
     }
 

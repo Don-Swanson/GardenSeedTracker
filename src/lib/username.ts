@@ -75,7 +75,7 @@ export async function checkUsernameAvailability(
     select: { id: true },
   })
   if (pendingSignup) {
-    return { available: false, error: 'This username is already claimed by a pending signup', normalized }
+    return { available: false, error: 'This username is already taken', normalized }
   }
 
   return { available: true, normalized }

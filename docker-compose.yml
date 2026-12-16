@@ -44,12 +44,14 @@ services:
       #- GOOGLE_CLIENT_SECRET=${GOOGLE_CLIENT_SECRET:-}
 
     volumes:
-      # Persist SQLite database
+      # Persist SQLite database (ensure host directory is writable by UID 1001)
       - ${GST_DATA_DIR:-./data}:/app/data
-    # Run as root initially to fix volume permissions, then drop to nextjs user
-    user: "0:0"
-    command: >
-      sh -c "chown -R 1001:1001 /app/data && su -s /bin/sh nextjs -c '/app/entrypoint.sh'"
+    # Run as the non-root nextjs user defined in the Dockerfile (never root)
+    user: "1001:1001"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     healthcheck:
       test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://127.0.0.1:3000/api/health"]
       interval: 30s
@@ -75,6 +77,10 @@ services:
       - SWAP_EXPIRY_URL=http://app:3000/api/cron/expire-swap-listings
       # 24-hour "HH:MM", in the container's UTC clock
       - REMINDER_TIME=${REMINDER_TIME:-13:00}
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
@@ -85,9 +91,9 @@ services:
         while true; do
           if [ "$(date -u +%H:%M)" = "$$REMINDER_TIME" ] && [ -n "$$CRON_SECRET" ]; then
             echo "[scheduler] Running planting-reminders cron"
-            curl -fsS -X POST -H "Authorization: Bearer $$CRON_SECRET" "$$REMINDER_URL" || echo "[scheduler] Request failed"
+            printf 'header = "Authorization: Bearer %s"\n' "$$CRON_SECRET" | curl -fsS -X POST --config - "$$REMINDER_URL" || echo "[scheduler] Request failed"
             echo "[scheduler] Running expire-swap-listings cron"
-            curl -fsS -X POST -H "Authorization: Bearer $$CRON_SECRET" "$$SWAP_EXPIRY_URL" || echo "[scheduler] Request failed"
+            printf 'header = "Authorization: Bearer %s"\n' "$$CRON_SECRET" | curl -fsS -X POST --config - "$$SWAP_EXPIRY_URL" || echo "[scheduler] Request failed"
             sleep 60
           fi
           sleep 30

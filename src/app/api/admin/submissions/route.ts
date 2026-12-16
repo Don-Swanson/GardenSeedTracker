@@ -1,23 +1,22 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { getServerSession } from 'next-auth'
-import { authOptions } from '@/lib/auth'
+import { getAdminSession } from '@/lib/auth'
 import { prisma } from '@/lib/prisma'
 
-// GET /api/admin/submissions - List plant submissions
+// GET /api/admin/submissions - List plant submissions with bounded pagination
 export async function GET(req: NextRequest) {
   try {
-    const session = await getServerSession(authOptions)
-    if (!session?.user || session.user.role !== 'admin') {
+    const session = await getAdminSession()
+    if (!session?.user?.id) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 403 })
     }
 
     const { searchParams } = new URL(req.url)
     const status = searchParams.get('status') || 'all'
-    const page = parseInt(searchParams.get('page') || '1')
-    const limit = parseInt(searchParams.get('limit') || '20')
+    const page = Math.max(1, parseInt(searchParams.get('page') || '1', 10) || 1)
+    const limit = Math.min(100, Math.max(1, parseInt(searchParams.get('limit') || '20', 10) || 20))
     const skip = (page - 1) * limit
 
-    const where: any = {}
+    const where: Record<string, unknown> = {}
     if (status && status !== 'all') {
       where.status = status
     }
@@ -30,32 +29,30 @@ export async function GET(req: NextRequest) {
             select: {
               id: true,
               email: true,
-              name: true
-            }
-          }
+              name: true,
+            },
+          },
         },
         orderBy: { createdAt: 'desc' },
         skip,
-        take: limit
+        take: limit,
       }),
-      prisma.plantRequest.count({ where })
+      prisma.plantRequest.count({ where }),
     ])
 
-    // For each submission, try to find the associated PlantingGuide with full data
-    const submissionsWithPlantData = await Promise.all(
-      submissions.map(async (submission: typeof submissions[0]) => {
-        const plantingGuide = await prisma.plantingGuide.findFirst({
-          where: {
-            name: submission.plantName,
-            isUserSubmitted: true
-          }
+    // Batch-fetch associated PlantingGuides in a single query (avoids N+1)
+    const plantNames = Array.from(new Set(submissions.map(s => s.plantName)))
+    const guides = plantNames.length > 0
+      ? await prisma.plantingGuide.findMany({
+          where: { name: { in: plantNames }, isUserSubmitted: true },
         })
-        return {
-          ...submission,
-          plantingGuide
-        }
-      })
-    )
+      : []
+    const guideByName = new Map(guides.map(g => [g.name, g]))
+
+    const submissionsWithPlantData = submissions.map(submission => ({
+      ...submission,
+      plantingGuide: guideByName.get(submission.plantName) ?? null,
+    }))
 
     return NextResponse.json({
       submissions: submissionsWithPlantData,
@@ -63,8 +60,8 @@ export async function GET(req: NextRequest) {
         page,
         limit,
         total,
-        totalPages: Math.ceil(total / limit)
-      }
+        totalPages: Math.ceil(total / limit),
+      },
     })
   } catch (error) {
     console.error('Error fetching submissions:', error)

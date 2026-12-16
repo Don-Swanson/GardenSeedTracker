@@ -1,28 +1,21 @@
 import { NextResponse } from 'next/server'
 import { getAuthSession } from '@/lib/auth'
 import { generateSupportEmailHtml, generateConfirmationEmailHtml } from '@/lib/support-email'
+import { checkRateLimit } from '@/lib/validation'
 
 const IS_PRODUCTION = process.env.NODE_ENV === 'production'
-const SUPPORT_EMAIL = 'support@example.com'
+const SUPPORT_EMAIL = process.env.SUPPORT_EMAIL || 'support@example.com'
 
-/**
- * Send email using nodemailer (standard emailer)
- */
 async function sendEmail(to: string, subject: string, html: string, replyTo?: string) {
   if (!IS_PRODUCTION) {
-    console.log('━'.repeat(60))
-    console.log('📧 SUPPORT EMAIL (DEV MODE - NOT SENT)')
-    console.log('━'.repeat(60))
-    console.log(`To: ${to}`)
-    console.log(`Subject: ${subject}`)
-    console.log(`Reply-To: ${replyTo || 'N/A'}`)
-    console.log('━'.repeat(60))
+    if (process.env.NODE_ENV === 'development') {
+      console.log('SUPPORT EMAIL (DEV MODE - NOT SENT):', subject)
+    }
     return
   }
 
   try {
     const nodemailer = require('nodemailer')
-    
     const transport = nodemailer.createTransport({
       host: process.env.EMAIL_SERVER_HOST,
       port: parseInt(process.env.EMAIL_SERVER_PORT || '587'),
@@ -40,10 +33,8 @@ async function sendEmail(to: string, subject: string, html: string, replyTo?: st
       subject,
       html,
     })
-
-    console.log(`✅ Support email sent to ${to}: ${subject}`)
   } catch (error) {
-    console.error(`❌ Failed to send support email to ${to}:`, error)
+    console.error('Failed to send support email:', error instanceof Error ? error.message : 'Unknown error')
     throw error
   }
 }
@@ -57,16 +48,20 @@ const categoryLabels: Record<string, string> = {
 
 export async function POST(request: Request) {
   try {
-    // Require authentication
     const session = await getAuthSession()
     if (!session?.user?.id || !session?.user?.email) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
     }
 
+    // Rate-limit support submissions per account to prevent inbox/SMTP flooding
+    const rateLimit = checkRateLimit(`support:${session.user.id}`, 5, 60 * 60 * 1000)
+    if (!rateLimit.allowed) {
+      return NextResponse.json({ error: 'Too many support requests. Please try again later.' }, { status: 429 })
+    }
+
     const data = await request.json()
     const { category, subject, message } = data
 
-    // Validate input
     if (typeof category !== 'string' || typeof subject !== 'string' || typeof message !== 'string' || !subject.trim() || !message.trim()) {
       return NextResponse.json({ error: 'All fields are required' }, { status: 400 })
     }
@@ -83,7 +78,6 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'Message too long' }, { status: 400 })
     }
 
-    // Send email notification to support
     await sendEmail(
       SUPPORT_EMAIL,
       `[${categoryLabels[category]}] ${subject}`,
@@ -95,10 +89,10 @@ export async function POST(request: Request) {
         userEmail: session.user.email,
         userId: session.user.id,
       }),
-      session.user.email // Reply-To
+      session.user.email
     )
 
-    // Send confirmation email to user
+    // Best-effort confirmation email so a confirmation failure never causes duplicate support tickets on retry
     await sendEmail(
       session.user.email,
       `We received your support request: ${subject}`,
@@ -108,14 +102,11 @@ export async function POST(request: Request) {
         message,
         category: categoryLabels[category],
       })
-    )
+    ).catch(err => console.error('Failed to send support confirmation email:', err instanceof Error ? err.message : 'Unknown error'))
 
     return NextResponse.json({ success: true })
   } catch (error) {
     console.error('Support request failed:', error)
-    return NextResponse.json(
-      { error: 'Failed to submit support request' },
-      { status: 500 }
-    )
+    return NextResponse.json({ error: 'Failed to submit support request' }, { status: 500 })
   }
 }

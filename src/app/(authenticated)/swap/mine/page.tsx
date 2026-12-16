@@ -20,7 +20,7 @@ export default async function MySwapListingsPage() {
   }
 
   const listings = await prisma.swapListing.findMany({
-    where: { userId: session.user.id },
+    where: { userId: session.user.id, status: { not: 'deleted' } },
     orderBy: { createdAt: 'desc' },
     include: {
       plantType: { select: { name: true } },

@@ -1,13 +1,8 @@
 import { NextResponse } from 'next/server'
 import { getServerSession } from 'next-auth'
-import { authOptions } from '@/lib/auth'
-import { cookies } from 'next/headers'
-import { prisma } from '@/lib/prisma'
-import { readImpersonationCookie } from '@/lib/impersonation'
+import { authOptions, resolveActiveImpersonation } from '@/lib/auth'
 
 // GET /api/admin/impersonate/status - Check current impersonation status
-// Note: This endpoint is accessible to check if we're in an impersonation session
-// even when viewing as a non-admin user
 export async function GET() {
   try {
     const session = await getServerSession(authOptions)
@@ -15,25 +10,18 @@ export async function GET() {
       return NextResponse.json({ impersonating: false })
     }
 
-    const cookieStore = await cookies()
-    const impersonationData = cookieStore.get('impersonation')
-    
-    if (impersonationData) {
-      try {
-        const userId = readImpersonationCookie(impersonationData.value, session.user.id)
-        const user = userId ? await prisma.user.findUnique({
-          where: { id: userId }, select: { id: true, name: true, email: true, role: true },
-        }) : null
-        if (user && user.role !== 'admin') {
-          return NextResponse.json({
-            impersonating: true,
-            user,
-            adminId: session.user.id
-          })
-        }
-      } catch {
-        return NextResponse.json({ impersonating: false })
-      }
+    const active = await resolveActiveImpersonation(session.user.id)
+    if (active) {
+      return NextResponse.json({
+        impersonating: true,
+        user: {
+          id: active.targetUser.id,
+          name: active.targetUser.name,
+          email: active.targetUser.email,
+          role: active.targetUser.role,
+        },
+        adminId: session.user.id,
+      })
     }
 
     return NextResponse.json({ impersonating: false })

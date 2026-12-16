@@ -68,4 +68,131 @@ test('record routes enforce ownership and reject another gardener’s location',
   }), { params: Promise.resolve({ id: wishlist.id }) })
   assert.equal(update.status, 200)
   assert.equal((await update.json()).sourceUrl, null)
+
+  // Seed updates also sanitize imageUrl against javascript: schemes
+  const seedUpdate = await seedRoute.PUT(new Request('http://localhost/api/seeds/test', {
+    method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ imageUrl: 'javascript:alert(1)' }),
+  }), { params: Promise.resolve({ id: seed.id }) })
+  assert.equal(seedUpdate.status, 200)
+  assert.equal((await seedUpdate.json()).imageUrl, null)
+})
+
+test('copied JWTs are revoked immediately when sessionVersion increments', async () => {
+  const user = await prisma.user.create({ data: { email: 'revoke@example.test', role: 'user' } })
+  const jwt = auth.authOptions.callbacks!.jwt!
+  const token = await jwt({ token: { id: user.id, role: 'user' } as JWT, user: { id: user.id, role: 'user' } } as Parameters<typeof jwt>[0])
+  assert.equal(token.sessionVersion, 0)
+
+  // Simulate signOut / email change / demotion incrementing sessionVersion
+  await prisma.user.update({ where: { id: user.id }, data: { sessionVersion: { increment: 1 } } })
+  await assert.rejects(
+    async () => jwt({ token } as Parameters<typeof jwt>[0]),
+    /Session has been revoked/
+  )
+})
+
+test('email change verification is read-only on GET and atomically consumes hashed tokens on POST', async () => {
+  const rawToken = 'test-raw-email-change-token-123456'
+  const user = await prisma.user.create({
+    data: {
+      email: 'old@example.test',
+      pendingEmail: 'new@example.test',
+      emailChangeToken: auth.hashToken(rawToken),
+      emailChangeExpires: new Date(Date.now() + 60_000),
+    },
+  })
+  await prisma.verificationToken.create({
+    data: { identifier: 'old@example.test', token: 'old-magic-link', expires: new Date(Date.now() + 60_000) },
+  })
+
+  const { NextRequest } = await import('next/server')
+  const verifyRoute = await import('../../src/app/api/auth/verify-email-change/route')
+
+  // GET must not mutate email
+  const getRes = await verifyRoute.GET(new NextRequest(`https://garden.example/api/auth/verify-email-change?token=${rawToken}`))
+  assert.equal(getRes.status, 307)
+  assert.equal((await prisma.user.findUniqueOrThrow({ where: { id: user.id } })).email, 'old@example.test')
+
+  // POST atomically updates email, increments sessionVersion, and purges old magic links
+  const postRes = await verifyRoute.POST(new NextRequest('https://garden.example/api/auth/verify-email-change', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ token: rawToken }),
+  }))
+  assert.equal(postRes.status, 200)
+  const updated = await prisma.user.findUniqueOrThrow({ where: { id: user.id } })
+  assert.equal(updated.email, 'new@example.test')
+  assert.equal(updated.emailChangeToken, null)
+  assert.equal(updated.sessionVersion, 1)
+  assert.equal(await prisma.verificationToken.count({ where: { identifier: 'old@example.test' } }), 0)
+
+  // Replay fails
+  const replay = await verifyRoute.POST(new NextRequest('https://garden.example/api/auth/verify-email-change', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ token: rawToken }),
+  }))
+  assert.equal(replay.status, 400)
+})
+
+test('swap listings strip private metadata, enforce blocks on detail, and protect moderation state', async t => {
+  const poster = await prisma.user.create({
+    data: { email: 'poster@example.test', name: 'Secret Real Name', username: 'poster_handle', lastActiveAt: new Date() },
+  })
+  const viewer = await prisma.user.create({
+    data: { email: 'viewer@example.test', name: 'Viewer Name', username: 'viewer_handle' },
+  })
+  const seed = await prisma.seed.create({ data: { userId: poster.id, customPlantName: 'Basil', quantity: 20 } })
+  const listing = await prisma.swapListing.create({
+    data: {
+      userId: poster.id,
+      type: 'offer',
+      seedId: seed.id,
+      customPlantName: 'Basil',
+      latitude: 30.52,
+      longitude: -86.49,
+      status: 'active',
+    },
+  })
+
+  const { NextRequest } = await import('next/server')
+  const nextAuth = require('next-auth/next')
+  let activeUser = viewer
+  t.mock.method(nextAuth, 'getServerSession', async () => ({ user: { id: activeUser.id, role: 'user', email: activeUser.email }, expires: '' }))
+
+  const detailRoute = await import('../../src/app/api/swap/listings/[id]/route')
+  const detailRes = await detailRoute.GET(new NextRequest(`https://garden.example/api/swap/listings/${listing.id}`), { params: Promise.resolve({ id: listing.id }) })
+  assert.equal(detailRes.status, 200)
+  const detailJson = await detailRes.json()
+  assert.equal(detailJson.latitude, undefined)
+  assert.equal(detailJson.longitude, undefined)
+  assert.equal(detailJson.seedId, undefined)
+  assert.equal(detailJson.user.name, undefined)
+  assert.equal(detailJson.user.lastActiveAt, undefined)
+  assert.equal(detailJson.user.username, 'poster_handle')
+
+  // Mutual block hides direct listing detail
+  await prisma.userBlock.create({ data: { blockerId: poster.id, blockedId: viewer.id } })
+  const blockedRes = await detailRoute.GET(new NextRequest(`https://garden.example/api/swap/listings/${listing.id}`), { params: Promise.resolve({ id: listing.id }) })
+  assert.equal(blockedRes.status, 404)
+
+  // Moderator hides listing -> owner cannot reactivate or delete it
+  await prisma.swapListing.update({ where: { id: listing.id }, data: { status: 'hidden' } })
+  activeUser = poster
+  const unhideAttempt = await detailRoute.PATCH(new NextRequest(`https://garden.example/api/swap/listings/${listing.id}`, {
+    method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ status: 'active' }),
+  }), { params: Promise.resolve({ id: listing.id }) })
+  assert.equal(unhideAttempt.status, 403)
+  assert.equal((await prisma.swapListing.findUniqueOrThrow({ where: { id: listing.id } })).status, 'hidden')
+
+  const deleteHiddenAttempt = await detailRoute.DELETE(new NextRequest(`https://garden.example/api/swap/listings/${listing.id}`, { method: 'DELETE' }), { params: Promise.resolve({ id: listing.id }) })
+  assert.equal(deleteHiddenAttempt.status, 403)
+
+  // Active listing with report -> owner DELETE soft-deletes and preserves report
+  const activeListing = await prisma.swapListing.create({ data: { userId: poster.id, type: 'offer', customPlantName: 'Mint', status: 'active' } })
+  const report = await prisma.swapReport.create({ data: { reporterId: viewer.id, listingId: activeListing.id, reportedUserId: poster.id, reason: 'spam' } })
+  const softDel = await detailRoute.DELETE(new NextRequest(`https://garden.example/api/swap/listings/${activeListing.id}`, { method: 'DELETE' }), { params: Promise.resolve({ id: activeListing.id }) })
+  assert.equal(softDel.status, 200)
+  assert.equal((await prisma.swapListing.findUniqueOrThrow({ where: { id: activeListing.id } })).status, 'deleted')
+  assert.ok(await prisma.swapReport.findUnique({ where: { id: report.id } }))
 })

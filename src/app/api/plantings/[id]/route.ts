@@ -1,6 +1,9 @@
 import { prisma } from '@/lib/prisma'
 import { NextResponse } from 'next/server'
 import { getAuthSession } from '@/lib/auth'
+import { sanitizeText, sanitizeInteger, validateEnum, MAX_LENGTHS } from '@/lib/validation'
+
+const PLANTING_STATUSES = ['planted', 'germinated', 'growing', 'harvested', 'failed'] as const
 
 export async function GET(
   request: Request,
@@ -70,16 +73,23 @@ export async function PUT(
       return NextResponse.json({ error: 'Location not found' }, { status: 404 })
     }
 
+    const parsedHarvestDate = data.harvestDate ? new Date(data.harvestDate) : null
+    if (parsedHarvestDate && isNaN(parsedHarvestDate.getTime())) {
+      return NextResponse.json({ error: 'Invalid harvest date' }, { status: 400 })
+    }
+
     const planting = await prisma.planting.update({
       where: { id },
       data: {
-        locationName: data.locationName || data.location,
-        locationId: data.locationId,
-        quantityPlanted: data.quantityPlanted,
-        harvestDate: data.harvestDate ? new Date(data.harvestDate) : null,
-        actualYield: data.actualYield,
-        status: data.status,
-        notes: data.notes,
+        locationName: (data.locationName === undefined && data.location === undefined)
+          ? undefined
+          : (sanitizeText(data.locationName || data.location, MAX_LENGTHS.name) || existing.locationName),
+        locationId: data.locationId === undefined ? undefined : (data.locationId || null),
+        quantityPlanted: data.quantityPlanted === undefined ? undefined : (sanitizeInteger(data.quantityPlanted, 1, 1000000) ?? existing.quantityPlanted),
+        harvestDate: data.harvestDate === undefined ? undefined : parsedHarvestDate,
+        actualYield: data.actualYield === undefined ? undefined : sanitizeText(data.actualYield, MAX_LENGTHS.shortText),
+        status: data.status === undefined ? undefined : validateEnum(data.status, PLANTING_STATUSES, existing.status as typeof PLANTING_STATUSES[number]),
+        notes: data.notes === undefined ? undefined : sanitizeText(data.notes, MAX_LENGTHS.notes),
       },
       include: {
         seed: true,

@@ -59,7 +59,7 @@ test('checkUsernameAvailability blocks names reserved by an unexpired pending si
   })
   const blocked = await checkUsernameAvailability(prisma, 'seedling_sam')
   assert.equal(blocked.available, false)
-  assert.match(blocked.error!, /pending signup/)
+  assert.match(blocked.error!, /already taken/)
 
   await prisma.signupData.create({
     data: { email: 'expired@example.test', name: 'Expired Person', username: 'wilted_walt', expiresAt: new Date(Date.now() - 60_000) },

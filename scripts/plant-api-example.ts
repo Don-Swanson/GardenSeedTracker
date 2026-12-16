@@ -109,7 +109,7 @@ async function searchPlants(search: string): Promise<void> {
     search,
     limit: 10
   })
-  console.log(`Search results for "${search}":`, result.data.map((p: any) => p.name))
+  console.log('Search results:', search, result.data.map((p: any) => p.name))
 }
 
 /**

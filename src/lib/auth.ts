@@ -3,10 +3,20 @@ import { NextAuthOptions, getServerSession } from 'next-auth'
 import { Adapter } from 'next-auth/adapters'
 import EmailProvider from 'next-auth/providers/email'
 import GoogleProvider from 'next-auth/providers/google'
+import { createHash } from 'node:crypto'
 import { prisma } from './prisma'
 import { cookies } from 'next/headers'
 import { notifyAdmins } from './admin-notifications'
-import { readImpersonationCookie } from './impersonation'
+import { readImpersonationCookiePayload } from './impersonation'
+import { checkRateLimit } from './validation'
+import { escapeHtml } from './html'
+
+const ABSOLUTE_SESSION_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000 // 30 days absolute cap
+export const SIGNUP_NONCE_COOKIE = 'gst_signup_nonce'
+
+export function hashToken(value: string): string {
+  return createHash('sha256').update(value).digest('hex')
+}
 
 // Email sending function - configure with your email service
 async function sendVerificationRequest({
@@ -19,14 +29,20 @@ async function sendVerificationRequest({
   provider: { from: string; server: any }
 }) {
   const IS_PRODUCTION = process.env.NODE_ENV === 'production'
+
+  // Rate-limit magic-link emails per recipient to prevent SMTP flooding
+  const normalizedEmail = email.trim().toLowerCase()
+  const rateLimit = checkRateLimit(`magic-link:${normalizedEmail}`, 5, 15 * 60 * 1000)
+  if (!rateLimit.allowed) {
+    throw new Error('Too many sign-in emails requested. Please try again later.')
+  }
   
-  // Always log in non-production for debugging
-  if (!IS_PRODUCTION) {
+  // Only log dev magic links in explicit development mode (never in production or CI/test)
+  if (process.env.NODE_ENV === 'development') {
     console.log('━'.repeat(60))
     console.log('🔐 MAGIC LINK LOGIN (DEV ONLY)')
     console.log('━'.repeat(60))
-    console.log(`Email: ${email}`)
-    console.log(`Click to sign in: ${url}`)
+    console.log('Click to sign in:', url)
     console.log('━'.repeat(60))
   }
   
@@ -35,6 +51,7 @@ async function sendVerificationRequest({
     const nodemailer = require('nodemailer')
     
     const transport = nodemailer.createTransport(provider.server)
+    const safeUrl = escapeHtml(url)
     
     const result = await transport.sendMail({
       to: email,
@@ -45,7 +62,7 @@ async function sendVerificationRequest({
         <div style="font-family: sans-serif; max-width: 600px; margin: 0 auto;">
           <h1 style="color: #16a34a;">🌱 Garden Seed Tracker</h1>
           <p>Click the button below to sign in to your account:</p>
-          <a href="${url}" style="display: inline-block; background: #16a34a; color: white; padding: 12px 24px; border-radius: 8px; text-decoration: none; font-weight: bold;">
+          <a href="${safeUrl}" style="display: inline-block; background: #16a34a; color: white; padding: 12px 24px; border-radius: 8px; text-decoration: none; font-weight: bold;">
             Sign In
           </a>
           <p style="margin-top: 24px; color: #666; font-size: 14px;">
@@ -60,10 +77,11 @@ async function sendVerificationRequest({
       `,
     })
     
-    console.log(`✅ Magic link email sent to ${email}`)
-    console.log(`📧 Message ID: ${result.messageId}`)
+    if (!IS_PRODUCTION) {
+      console.log('Magic link email sent. Message ID:', result.messageId)
+    }
   } catch (error) {
-    console.error('❌ Failed to send magic link email:', error)
+    console.error('Failed to send magic link email:', error instanceof Error ? error.message : 'Unknown error')
     throw error
   }
 }
@@ -126,14 +144,34 @@ export const authOptions: NextAuthOptions = {
   ],
   callbacks: {
     async jwt({ token, user }) {
-      // Recheck account existence and permissions on every server session read.
-      // A signed JWT must not retain privileges after demotion or deletion.
+      // Recheck account existence, role, and sessionVersion on every server session read.
+      // A signed JWT must not retain privileges after logout, email change, demotion, or deletion.
       const id = user?.id || token.id
       const dbUser = id ? await prisma.user.findUnique({
         where: { id },
-        select: { id: true, role: true, email: true, name: true, lastActiveAt: true, onboardedAt: true },
+        select: { id: true, role: true, email: true, name: true, lastActiveAt: true, onboardedAt: true, sessionVersion: true },
       }) : null
       if (!dbUser) throw new Error('Session account no longer exists')
+
+      if (user) {
+        token.sessionVersion = dbUser.sessionVersion
+        token.issuedAt = Date.now()
+      } else {
+        if (typeof token.sessionVersion === 'number') {
+          if (token.sessionVersion !== dbUser.sessionVersion) {
+            throw new Error('Session has been revoked')
+          }
+        } else if (dbUser.sessionVersion > 0) {
+          throw new Error('Session has been revoked')
+        } else {
+          token.sessionVersion = 0
+        }
+
+        if (typeof token.issuedAt === 'number' && Date.now() - token.issuedAt > ABSOLUTE_SESSION_MAX_AGE_MS) {
+          throw new Error('Session expired')
+        }
+      }
+
       token.id = dbUser.id
       token.role = dbUser.role
       token.email = dbUser.email
@@ -170,53 +208,74 @@ export const authOptions: NextAuthOptions = {
       }
       return session
     },
-    async signIn({ user }) {
-      // Check if the user wants to be remembered (passed via URL params)
-      // This is handled separately in the extend-session endpoint
+    async signIn() {
       return true
     },
   },
   events: {
+    async signOut({ token }) {
+      if (token?.id && typeof token.id === 'string') {
+        try {
+          await prisma.user.update({
+            where: { id: token.id },
+            data: { sessionVersion: { increment: 1 } },
+          })
+          // Also revoke any active impersonation sessions started by this user
+          await prisma.impersonationSession.updateMany({
+            where: { adminId: token.id, revokedAt: null },
+            data: { revokedAt: new Date() },
+          })
+        } catch (err) {
+          console.error('Failed to increment sessionVersion on signOut:', err)
+        }
+      }
+    },
     async createUser({ user }) {
-      // Check if this is the first user in the database - make them admin
+      // First registered user becomes admin (intentional bootstrap behavior)
       const userCount = await prisma.user.count()
       if (userCount === 1) {
-        // This is the first user, make them admin
         await prisma.user.update({
           where: { id: user.id },
           data: { role: 'admin' }
         })
-        console.log(`🔐 First user ${user.email} has been granted admin privileges`)
       }
       
-      // Check if there's pending signup data for this email
+      // Check if there's pending signup data for this email, bound to the initiating browser
       if (user.email) {
         const signupData = await prisma.signupData.findUnique({
           where: { email: user.email.toLowerCase() }
         })
         
         if (signupData && signupData.expiresAt > new Date()) {
-          // Apply the signup data to the new user. Since they already went
-          // through the guided /auth/signup form, mark onboarding complete -
-          // they won't be redirected to /auth/setup-profile.
-          await prisma.user.update({
-            where: { id: user.id },
-            data: {
-              name: signupData.name,
-              username: signupData.username,
-              onboardedAt: new Date(),
+          let nonceMatches = !signupData.nonceHash
+          if (signupData.nonceHash) {
+            try {
+              const cookieStore = await cookies()
+              const cookieNonce = cookieStore.get(SIGNUP_NONCE_COOKIE)?.value
+              if (cookieNonce && hashToken(cookieNonce) === signupData.nonceHash) {
+                nonceMatches = true
+              }
+            } catch {
+              nonceMatches = false
             }
-          })
-          
-          // Delete the signup data
-          await prisma.signupData.delete({
-            where: { email: user.email.toLowerCase() }
-          })
+          }
+
+          if (nonceMatches) {
+            // Apply the signup data to the new user. Since they already went
+            // through the guided /auth/signup form in this browser, mark onboarding complete.
+            await prisma.user.update({
+              where: { id: user.id },
+              data: {
+                name: signupData.name,
+                username: signupData.username,
+                onboardedAt: new Date(),
+              }
+            })
+            await prisma.signupData.delete({
+              where: { email: user.email.toLowerCase() }
+            })
+          }
         }
-        // No pending signup data means this account was created directly
-        // (e.g. Google OAuth, or a magic link for an email that never went
-        // through /auth/signup) - leave onboardedAt null so they're guided
-        // through setup-profile once.
       }
       
       // Create default user settings when a new user signs up
@@ -236,6 +295,64 @@ export const authOptions: NextAuthOptions = {
   },
 }
 
+/**
+ * Resolve an active, non-revoked impersonation session for the given admin, if any.
+ */
+export async function resolveActiveImpersonation(adminId: string): Promise<{
+  sessionId?: string
+  targetUser: {
+    id: string
+    email: string
+    name: string | null
+    role: string
+    onboardedAt: Date | null
+  }
+} | null> {
+  try {
+    const cookieStore = await cookies()
+    const impersonationCookie = cookieStore.get('impersonation')
+    if (!impersonationCookie) return null
+
+    const payload = readImpersonationCookiePayload(impersonationCookie.value, adminId)
+    if (!payload) return null
+
+    // If the cookie carries a server-side sessionId, verify it has not been revoked
+    if (payload.sessionId) {
+      const dbImp = await prisma.impersonationSession.findFirst({
+        where: {
+          id: payload.sessionId,
+          adminId,
+          targetUserId: payload.userId,
+          revokedAt: null,
+          expiresAt: { gt: new Date() },
+        },
+        select: { id: true },
+      })
+      if (!dbImp) return null
+    }
+
+    const impersonatedUser = await prisma.user.findUnique({
+      where: { id: payload.userId },
+      select: {
+        id: true,
+        email: true,
+        name: true,
+        role: true,
+        onboardedAt: true,
+      },
+    })
+
+    if (!impersonatedUser || impersonatedUser.role === 'admin') {
+      return null
+    }
+
+    return { sessionId: payload.sessionId, targetUser: impersonatedUser }
+  } catch (error) {
+    console.error('Error checking impersonation:', error)
+    return null
+  }
+}
+
 export async function getAuthSession() {
   const session = await getServerSession(authOptions)
   
@@ -245,52 +362,41 @@ export async function getAuthSession() {
   
   // Check if admin is impersonating another user
   if (session?.user?.role === 'admin') {
-    try {
-      const cookieStore = await cookies()
-      const impersonationCookie = cookieStore.get('impersonation')
-      
-      if (impersonationCookie) {
-        const targetUserId = readImpersonationCookie(impersonationCookie.value, session.user.id)
-        
-        // Verify the impersonation is valid and the admin matches
-        if (targetUserId) {
-          // Fetch fresh user data for the impersonated user
-          const impersonatedUser = await prisma.user.findUnique({
-            where: { id: targetUserId },
-            select: {
-              id: true,
-              email: true,
-              name: true,
-              role: true,
-              onboardedAt: true,
-            }
-          })
-          
-          if (impersonatedUser && impersonatedUser.role !== 'admin') {
-            // Return session with impersonated user's data
-            return {
-              ...session,
-              user: {
-                ...session.user,
-                id: impersonatedUser.id,
-                email: impersonatedUser.email,
-                name: impersonatedUser.name,
-                role: impersonatedUser.role,
-                onboardedAt: impersonatedUser.onboardedAt ? impersonatedUser.onboardedAt.toISOString() : null,
-                // Keep track that this is an impersonation session
-                isImpersonating: true,
-                originalAdminId: session.user.id,
-              }
-            }
-          }
+    const active = await resolveActiveImpersonation(session.user.id)
+    if (active) {
+      const { targetUser } = active
+      return {
+        ...session,
+        user: {
+          ...session.user,
+          id: targetUser.id,
+          email: targetUser.email,
+          name: targetUser.name,
+          role: targetUser.role,
+          onboardedAt: targetUser.onboardedAt ? targetUser.onboardedAt.toISOString() : null,
+          isImpersonating: true,
+          originalAdminId: session.user.id,
         }
       }
-    } catch (error) {
-      // If there's an error parsing impersonation, just return normal session
-      console.error('Error checking impersonation:', error)
     }
   }
   
+  return session
+}
+
+/**
+ * Require a real admin session that is NOT currently impersonating another user.
+ * Use this on all admin API routes except impersonation status/stop.
+ */
+export async function getAdminSession() {
+  const session = await getServerSession(authOptions)
+  if (!session?.user?.id || session.user.role !== 'admin') {
+    return null
+  }
+  const active = await resolveActiveImpersonation(session.user.id)
+  if (active) {
+    return null
+  }
   return session
 }
 
